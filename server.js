@@ -16,7 +16,13 @@
 //    one from MOST common to LEAST common, one-offs last (Chips's order).
 //    Skippable and replayable; owner preview can play it pre-reveal.
 //  - Owner can erase the board and override reveal (testing).
-//  - Entries after reveal are allowed and join the wall instantly.
+//  - Contributor-only reveal: after 00:01 the walls/reveal/reactions are
+//    served ONLY to phones/devices that submitted an entry (device token
+//    from submission), or that unlock with the phone number + name they
+//    submitted with (recovery for cleared storage / another browser).
+//    Non-contributors see a locked message. Late submission after reveal
+//    is allowed and unlocks the reveal for that phone (contribute-to-see).
+//    Owner always sees everything.
 // Persistence: Upstash Redis REST if UPSTASH_REDIS_REST_URL/TOKEN set,
 // otherwise local JSON file (data/db.json).
 const http = require('http');
@@ -41,10 +47,11 @@ const REVEAL_AT = process.env.PREDICTIONS_REVEAL_AT
   : DEFAULT_REVEAL_AT;
 const MAX_PER_PHONE = 3;
 
-let db = { predictions: [], revealOverride: null };
+let db = { predictions: [], revealOverride: null, contributorGrants: [] };
 let ready = false;
 let storageError = misconfigured ? 'Only one Upstash env var set — set both UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN.' : null;
 let saveChain = Promise.resolve();
+const unlockAttempts = new Map(); // rate limit for /api/unlock
 
 const CATEGORIES = ['Love', 'Money', 'Travel', 'Health', 'Career', 'World', 'Wild card'];
 const RESOLUTION_CATEGORIES = ['Health & fitness', 'Money', 'Travel', 'Family & friends', 'Career', 'Mind & calm', 'Wild card'];
@@ -191,8 +198,9 @@ async function upstash(cmd) {
   return j.result;
 }
 function migrate() {
-  if (!db || !Array.isArray(db.predictions)) db = { predictions: [], revealOverride: null };
+  if (!db || !Array.isArray(db.predictions)) db = { predictions: [], revealOverride: null, contributorGrants: [] };
   if (!('revealOverride' in db)) db.revealOverride = null;
+  if (!Array.isArray(db.contributorGrants)) db.contributorGrants = []; // legacy DBs: phone unlock covers old submitters
   for (const p of db.predictions) {
     if (p.type !== 'resolution') p.type = 'prediction'; // legacy entries are predictions
     if (!p.reactions) p.reactions = { heart: 0, laugh: 0, crystal: 0 };
@@ -241,18 +249,53 @@ function entriesForPhone(phoneKey, type) {
   return db.predictions.filter(p => p.phoneKey === phoneKey && (!type || typeOf(p) === type)).length;
 }
 const entriesOfType = type => db.predictions.filter(p => typeOf(p) === type);
-function publicPrediction(p, token, group) {
+// Contributor identity: device token used at submission (stored on entries),
+// or an unlock grant binding this device token to a phone that has entries.
+// Tokens are hashed in grants; a grant only counts while that phone still
+// has at least one entry (erase/delete revokes it in effect).
+const tokenHash = token => crypto.createHash('sha256').update(String(token || '')).digest('hex');
+function grantPhoneKeys(token) {
+  if (!token) return [];
+  const h = tokenHash(token);
+  return (db.contributorGrants || []).filter(g => g.tokenHash === h).map(g => g.phoneKey)
+    .filter(k => k && db.predictions.some(p => p.phoneKey === k));
+}
+function contributorPhoneKeys(token) {
+  const keys = new Set(grantPhoneKeys(token));
+  if (token) for (const p of db.predictions) if (p.deviceToken === token && p.phoneKey) keys.add(p.phoneKey);
+  return [...keys];
+}
+function isContributor(token) {
+  if (!token) return false;
+  if (db.predictions.some(p => p.deviceToken === token)) return true;
+  return grantPhoneKeys(token).length > 0;
+}
+function addGrant(token, phoneKey) {
+  if (!token || !phoneKey) return;
+  if (!Array.isArray(db.contributorGrants)) db.contributorGrants = [];
+  const h = tokenHash(token);
+  if (!db.contributorGrants.some(g => g.tokenHash === h && g.phoneKey === phoneKey)) {
+    db.contributorGrants.push({ tokenHash: h, phoneKey, createdAt: Date.now() });
+  }
+}
+const normName = n => clean(n, 40).toLowerCase();
+function nameMatches(submitted, stored) {
+  const a = normName(submitted), b = normName(stored);
+  if (!a || !b) return false;
+  return a === b || a.split(' ')[0] === b.split(' ')[0]; // full name or first name
+}
+function publicPrediction(p, token, group, phoneKeys) {
   return {
     id: p.id, type: typeOf(p), name: p.name, prediction: p.prediction, text: p.prediction, category: p.category,
     confidence: p.confidence, reactions: p.reactions, createdAt: p.createdAt,
-    mine: !!token && p.deviceToken === token,
+    mine: (!!token && p.deviceToken === token) || !!(phoneKeys && p.phoneKey && phoneKeys.includes(p.phoneKey)),
     myReaction: (token && p.reactedBy && p.reactedBy[token]) || null,
     groupPeople: group ? group.people : 1,
     groupCount: group ? group.count : 1,
     popular: group ? group.popular : false,
   };
 }
-function wallFor(type, token) {
+function wallFor(type, token, phoneKeys) {
   const list = entriesOfType(type);
   const groups = groupEntries(list);
   const groupOf = new Map();
@@ -263,7 +306,7 @@ function wallFor(type, token) {
       if (gb.people !== ga.people) return gb.people - ga.people; // most common first
       return b.createdAt - a.createdAt;
     })
-    .map(p => publicPrediction(p, token, groupOf.get(p.id)));
+    .map(p => publicPrediction(p, token, groupOf.get(p.id), phoneKeys));
   const themes = groups.filter(g => g.popular)
     .sort((a, b) => b.people - a.people || b.count - a.count)
     .slice(0, 5)
@@ -278,12 +321,12 @@ function wallFor(type, token) {
       category: g.category, popular: true,
       tier: g.people >= 4 ? 'xl' : g.people === 3 ? 'lg' : 'md',
       entries: [...g.members].sort((a, b) => a.createdAt - b.createdAt)
-        .map(m => publicPrediction(m, token, g)),
+        .map(m => publicPrediction(m, token, g, phoneKeys)),
     }));
   const oneOffs = groups.filter(g => !g.popular)
     .flatMap(g => g.members)
     .sort((a, b) => b.createdAt - a.createdAt)
-    .map(m => publicPrediction(m, token, groupOf.get(m.id)));
+    .map(m => publicPrediction(m, token, groupOf.get(m.id), phoneKeys));
   // Reveal sequence order (Chips): most common first, descending to least
   // common, one-offs last. Owner preview and guest reveal share this data.
   const revealOrder = groupCards.map((g, i) => ({
@@ -304,8 +347,12 @@ function stateFor(token, ownerKey) {
   const owner = isOwner(ownerKey);
   const now = Date.now();
   const revealed = isRevealed(now);
-  const canSee = owner || revealed;
-  const mine = token ? db.predictions.filter(p => p.deviceToken === token) : [];
+  const phoneKeys = contributorPhoneKeys(token);
+  const contributor = isContributor(token);
+  // Contributor-only reveal: owner always; guests only after reveal AND
+  // only if this phone/device submitted (or unlocked by phone + name).
+  const canSee = owner || (revealed && contributor);
+  const mine = token ? db.predictions.filter(p => p.deviceToken === token || (p.phoneKey && phoneKeys.includes(p.phoneKey))) : [];
   const myPreds = mine.filter(p => typeOf(p) === 'prediction');
   const myRes = mine.filter(p => typeOf(p) === 'resolution');
   const predCount = entriesOfType('prediction').length;
@@ -313,6 +360,8 @@ function stateFor(token, ownerKey) {
   const mineMap = p => ({ id: p.id, type: typeOf(p), prediction: p.prediction, text: p.prediction, category: p.category, confidence: p.confidence, createdAt: p.createdAt });
   const out = {
     ok: true, ready, owner, revealed,
+    contributor, canSeeWalls: canSee,
+    revealLocked: revealed && !canSee, // revealed, but this phone did not contribute
     revealAt: REVEAL_AT, serverNow: now,
     count: predCount,
     predictionCount: predCount,
@@ -327,7 +376,7 @@ function stateFor(token, ownerKey) {
     myCount: mine.length,
     myPredictionCount: myPreds.length,
     myResolutionCount: myRes.length,
-    contributed: mine.length > 0,
+    contributed: contributor,
     categories: CATEGORIES,
     resolutionCategories: RESOLUTION_CATEGORIES,
     // Own sealed entries are visible only to their own device.
@@ -345,11 +394,11 @@ function stateFor(token, ownerKey) {
     resolutionRevealOrder: [],
   };
   if (canSee) {
-    const pw = wallFor('prediction', token);
+    const pw = wallFor('prediction', token, phoneKeys);
     out.predictions = pw.entries; out.themes = pw.themes;
     out.predictionGroups = pw.groups; out.predictionOneOffs = pw.oneOffs;
     out.predictionRevealOrder = pw.revealOrder;
-    const rw = wallFor('resolution', token);
+    const rw = wallFor('resolution', token, phoneKeys);
     out.resolutions = rw.entries; out.resolutionThemes = rw.themes;
     out.resolutionGroups = rw.groups; out.resolutionOneOffs = rw.oneOffs;
     out.resolutionRevealOrder = rw.revealOrder;
@@ -614,7 +663,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margi
   <section id="sealedCard" class="card sealed hidden">
     <div class="env" aria-hidden="true">💌</div>
     <h2>Sealed! 🤫</h2>
-    <p class="hint" id="sealedText">Your entry is in the envelope. Both walls open for everyone at 00:01 UAE time.</p>
+    <p class="hint" id="sealedText">Your entry is in the envelope. Both walls open at 00:01 UAE time — only on phones that sealed an entry.</p>
     <div class="mine-list" id="mineList"></div>
     <div class="row" style="justify-content:center">
       <button id="anotherBtn" class="ghost">➕ Add more</button>
@@ -651,6 +700,18 @@ footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margi
     <h2 id="sealedPageTitle">Sealed until 00:01 🤫</h2>
     <p class="hint" id="sealedPageText"></p>
     <button id="sealedPageAdd" class="ghost">✍️ Add yours meanwhile</button>
+    <div id="unlockBox" class="hidden" style="margin-top:18px;text-align:left">
+      <h3>📱 Submitted from this phone number?</h3>
+      <p class="hint">Unlock the reveal with the phone number and name you submitted with (handy if you cleared your browser or switched phones).</p>
+      <label>Your name *
+        <input id="unlockName" maxlength="40" placeholder="e.g. Chips" autocomplete="name">
+      </label>
+      <label>Phone number *
+        <input id="unlockPhone" maxlength="25" placeholder="+971 5x xxx xxxx" autocomplete="tel" inputmode="tel">
+      </label>
+      <button id="unlockBtn" class="primary">🔓 Unlock the reveal</button>
+      <p class="hint">Never submitted? Add a prediction or resolution above — late entries unlock the reveal too.</p>
+    </div>
   </section>
 
   <!-- Owner -->
@@ -757,8 +818,10 @@ function renderChips() {
 function updateSubmitLabel() {
   $('submitBtn').textContent = S && S.revealed ? '🔮✨ Add to the walls' : '🔮✨ Seal both';
   $('formHint').textContent = S && S.revealed
-    ? 'Both walls are open — new entries appear instantly. Fill in both fields, or just one. Up to 3 predictions + 3 resolutions per phone.'
-    : 'Nobody sees either wall until 00:01 UAE time — not even you. Fill in both fields, or just one. Up to 3 predictions + 3 resolutions per phone.';
+    ? (S.contributor || S.owner
+      ? 'Both walls are open for you — new entries appear instantly. Fill in both fields, or just one. Up to 3 predictions + 3 resolutions per phone.'
+      : '🔒 The reveal only opens for guests who sealed an entry. Add yours now and it unlocks for this phone. Up to 3 predictions + 3 resolutions per phone.')
+    : 'Nobody sees either wall until 00:01 UAE time — and then only on phones that sealed an entry. Fill in both fields, or just one. Up to 3 predictions + 3 resolutions per phone.';
 }
 function setView(v) {
   view = v;
@@ -769,7 +832,7 @@ function setView(v) {
 }
 function entryCard(p, type) {
   var said = p.popular ? '<span class="badge said">× ' + p.groupPeople + ' people said this</span>' : '';
-  var reacts = S.revealed
+  var reacts = (S.revealed && (S.contributor || S.owner))
     ? '<div class="reacts">' + Object.keys(REACT_ICON).map(function(r){
         return '<button class="react ' + (p.myReaction===r?'on':'') + '" data-id="' + p.id + '" data-r="' + r + '">' + REACT_ICON[r] + ' ' + (p.reactions[r]||0) + '</button>';
       }).join('') + '</div>'
@@ -783,7 +846,7 @@ function entryCard(p, type) {
     '<p>' + esc(p.prediction) + '</p>' + reacts + '</article>';
 }
 function memberCard(p, type, cls, noReacts) {
-  var reacts = (S.revealed && !noReacts)
+  var reacts = (S.revealed && (S.contributor || S.owner) && !noReacts)
     ? '<div class="reacts">' + Object.keys(REACT_ICON).map(function(r){
         return '<button class="react ' + (p.myReaction===r?'on':'') + '" data-id="' + p.id + '" data-r="' + r + '">' + REACT_ICON[r] + ' ' + (p.reactions[r]||0) + '</button>';
       }).join('') + '</div>'
@@ -843,8 +906,11 @@ function render() {
   renderChips();
   $('countdownBox').classList.toggle('hidden', S.revealed);
   $('revealedNote').classList.toggle('hidden', !S.revealed);
-  var justRevealed = S.revealed && !wasRevealed && S.totalCount > 0;
-  wasRevealed = S.revealed;
+  $('revealedNote').textContent = S.revealLocked
+    ? '🔒 The reveal is open — for guests who sealed a prediction or resolution.'
+    : '🎉 Both walls are open — Happy 2027!';
+  var justRevealed = S.revealed && S.canSeeWalls && !wasRevealed && S.totalCount > 0;
+  wasRevealed = !!(S.revealed && S.canSeeWalls);
   if (justRevealed && !revealPlaying) {
     var seenKey = 'pred2027-reveal-seen-' + S.revealAt;
     if (!localStorage.getItem(seenKey)) {
@@ -854,7 +920,7 @@ function render() {
   }
   updateSubmitLabel();
 
-  var canSee = S.revealed || S.owner;
+  var canSee = !!S.canSeeWalls; // owner, or revealed + contributor phone
   var replayLabel = (S.owner && !S.revealed) ? '▶ Play reveal preview' : '▶ Replay reveal';
   $('replayPredBtn').classList.toggle('hidden', !canSee);
   $('replayResBtn').classList.toggle('hidden', !canSee);
@@ -871,9 +937,20 @@ function render() {
   $('sealedPage').classList.toggle('hidden', !sealedPage);
   if (sealedPage) {
     var isRes = view === 'resolutions';
-    $('sealedPageTitle').textContent = (isRes ? '✨ Resolutions' : '🔮 Predictions') + ' sealed until 00:01 🤫';
-    $('sealedPageText').textContent = (isRes ? S.resolutionCount + ' resolutions from ' + S.uniqueResolvers + ' people' : S.predictionCount + ' predictions from ' + S.uniquePredictors + ' people') +
-      ' are in the envelope. This wall opens for everyone at 00:01 UAE time, 1 Jan 2027.';
+    if (S.revealLocked) {
+      $('sealedPageTitle').textContent = '🔒 This reveal is for guests who sealed an entry';
+      $('sealedPageText').textContent = 'The ' + (isRes ? 'resolutions' : 'predictions') + ' wall only opens on phones that submitted a prediction or resolution. Unlock with your submitted phone number + name below — or add a late entry and it unlocks for you.';
+      $('sealedPageAdd').textContent = '✍️ Add a late entry to unlock';
+      $('unlockBox').classList.remove('hidden');
+      if (!$('unlockName').value) $('unlockName').value = localStorage.getItem('pred2027-name') || '';
+      if (!$('unlockPhone').value) $('unlockPhone').value = localStorage.getItem('pred2027-phone') || '';
+    } else {
+      $('sealedPageTitle').textContent = (isRes ? '✨ Resolutions' : '🔮 Predictions') + ' sealed until 00:01 🤫';
+      $('sealedPageText').textContent = (isRes ? S.resolutionCount + ' resolutions from ' + S.uniqueResolvers + ' people' : S.predictionCount + ' predictions from ' + S.uniquePredictors + ' people') +
+        ' are in the envelope. This wall opens at 00:01 UAE time, 1 Jan 2027 — only for guests who sealed an entry.';
+      $('sealedPageAdd').textContent = '✍️ Add yours meanwhile';
+      $('unlockBox').classList.add('hidden');
+    }
   }
 
   if (sealed) {
@@ -982,7 +1059,14 @@ function doSubmit() {
     } else {
       showForm = false; render(); celebrate(90);
       var what = sub.accepted.length === 2 ? 'prediction + resolution' : (sub.accepted[0] === 'resolution' ? 'resolution' : 'prediction');
-      toast(S.revealed ? '🎉 Your ' + what + ' is on the wall!' : '💌 Sealed! Your ' + what + ' — see you at 00:01.');
+      toast(S.revealed ? '🎉 Your ' + what + ' is on the wall — reveal unlocked for this phone!' : '💌 Sealed! Your ' + what + ' — see you at 00:01.');
+      if (S.revealed && S.canSeeWalls) {
+        var seenKey2 = 'pred2027-reveal-seen-' + S.revealAt;
+        if (!localStorage.getItem(seenKey2)) {
+          localStorage.setItem(seenKey2, '1');
+          setTimeout(function(){ playReveal('all'); }, 600);
+        }
+      }
       window.scrollTo({top:0, behavior:'smooth'});
     }
   }).catch(function(e){ toast(e.message); })
@@ -1015,6 +1099,23 @@ $('anotherBtn').onclick = function(){ openForm(); };
 $('anotherBtn2').onclick = function(){ openForm('prediction'); };
 $('anotherResBtn2').onclick = function(){ openForm('resolution'); };
 $('sealedPageAdd').onclick = function(){ openForm(view === 'resolutions' ? 'resolution' : 'prediction'); };
+$('unlockBtn').onclick = function(){
+  var btn = $('unlockBtn'); btn.disabled = true;
+  api('/api/unlock', {name: $('unlockName').value, phone: $('unlockPhone').value})
+    .then(function(j){
+      S = j;
+      localStorage.setItem('pred2027-name', $('unlockName').value.trim());
+      localStorage.setItem('pred2027-phone', $('unlockPhone').value.trim());
+      render(); toast('🔓 Unlocked — welcome to the reveal!');
+      var seenKey = 'pred2027-reveal-seen-' + S.revealAt;
+      if (S.revealed && S.canSeeWalls && !localStorage.getItem(seenKey)) {
+        localStorage.setItem(seenKey, '1');
+        setTimeout(function(){ playReveal('all'); }, 400);
+      }
+    })
+    .catch(function(e){ toast(e.message); })
+    .then(function(){ btn.disabled = false; });
+};
 $('ownerToggle').onclick = function(){ $('ownerPanel').classList.toggle('hidden'); };
 $('ownerBtn').onclick = function(){
   ownerKey = $('ownerKey').value.trim();
@@ -1030,7 +1131,7 @@ function ownerAction(path, body, msg, after) {
     .catch(function(e){ toast(e.message); });
 }
 $('revealNowBtn').onclick = function(){
-  ownerAction('/api/reveal', {action:'reveal'}, '🎉 Both walls revealed to everyone.', function(){
+  ownerAction('/api/reveal', {action:'reveal'}, '🎉 Both walls revealed — to contributor phones only.', function(){
     localStorage.setItem('pred2027-reveal-seen-' + S.revealAt, '1');
     playReveal('all');
   });
@@ -1104,7 +1205,7 @@ function buildRevealSteps(scope) {
   return steps;
 }
 function playReveal(scope) {
-  if (!S || !(S.revealed || S.owner)) return;
+  if (!S || !S.canSeeWalls) return; // reveal only for owner / contributor phones
   revealScope = scope || 'all';
   revealSteps = buildRevealSteps(revealScope);
   revealIdx = 0; revealPlaying = true;
@@ -1279,7 +1380,7 @@ const server = http.createServer(async (req, res) => {
         resolutions: entriesOfType('resolution').length,
         totalEntries: db.predictions.length,
         uniqueUsers: uniqueUsers(), uniquePredictors: uniqueUsers('prediction'), uniqueResolvers: uniqueUsers('resolution'),
-        revealed: isRevealed(), revealAt: REVEAL_AT, error: storageError,
+        revealed: isRevealed(), revealAt: REVEAL_AT, contributorOnlyReveal: true, error: storageError,
       });
     }
     if (p.startsWith('/api/')) {
@@ -1353,14 +1454,42 @@ const server = http.createServer(async (req, res) => {
         if (!accepted.length) {
           return send(res, 429, { error: skipped.map(x => x.reason).join(' ') + ' 🎉' });
         }
+        addGrant(token, phone.key); // this phone/device is a contributor
         await save();
         const out = stateFor(token, body.ownerKey);
         out.submission = { accepted, skipped };
         return send(res, 200, out);
       }
 
+      // Phone + name unlock: recovery for contributors on a new/cleared
+      // browser. Generic error (no hint whether phone or name was wrong),
+      // simple in-memory rate limit per device token + IP.
+      if (p === '/api/unlock') {
+        if (!token) return send(res, 400, { error: 'Missing device token — refresh and try again.' });
+        const nowMs = Date.now();
+        const rlKey = token + '|' + (req.socket && req.socket.remoteAddress || '');
+        unlockAttempts.set(rlKey, (unlockAttempts.get(rlKey) || []).filter(t => nowMs - t < 10 * 60 * 1000));
+        if (unlockAttempts.get(rlKey).length >= 20) {
+          return send(res, 429, { error: 'Too many unlock tries — wait a few minutes and try again.' });
+        }
+        unlockAttempts.get(rlKey).push(nowMs);
+        const phone = normalisePhone(body.phone);
+        const entries = phone ? db.predictions.filter(x => x.phoneKey === phone.key) : [];
+        if (!phone || !entries.length || !entries.some(x => nameMatches(body.name, x.name))) {
+          return send(res, 403, { error: '🔒 That phone number and name do not match a sealed entry. Check both — or add a late entry to unlock.' });
+        }
+        addGrant(token, phone.key);
+        await save();
+        const out = stateFor(token, body.ownerKey);
+        out.unlocked = true;
+        return send(res, 200, out);
+      }
+
       if (p === '/api/react') {
         if (!isRevealed()) return send(res, 403, { error: '🤫 The wall is sealed until 00:01 UAE time — reactions open at the reveal.' });
+        if (!isContributor(token) && !isOwner(body.ownerKey)) {
+          return send(res, 403, { error: '🔒 Reactions are for guests who sealed an entry — add yours or unlock with your submitted phone + name.' });
+        }
         const pred = db.predictions.find(x => x.id === body.id);
         if (!pred) return send(res, 404, { error: 'Entry not found.' });
         const reaction = REACTIONS.includes(body.reaction) ? body.reaction : null;
@@ -1401,6 +1530,7 @@ const server = http.createServer(async (req, res) => {
         if (!isOwner(body.ownerKey)) return send(res, 403, { error: 'Owner key required.' });
         if (body.confirm !== 'ERASE') return send(res, 400, { error: 'Type ERASE to confirm wiping the board.' });
         db.predictions = [];
+        db.contributorGrants = [];
         db.revealOverride = null;
         await save();
         return send(res, 200, stateFor(token, body.ownerKey));
