@@ -10,8 +10,11 @@
 //  - Owner (OWNER_KEY) sees all entries live, incl. phone numbers.
 //  - Phone number required, normalised; max 3 predictions AND 3 resolutions per phone.
 //  - Unique people counted by phone number (overall + per wall).
-//  - Similar predictions are grouped; popular ones are bolded with
-//    "x N people said this".
+//  - Proper grouped wall: similar entries cluster into bold theme cards
+//    ("x N people said this"), most-common first/biggest; one-offs below.
+//  - Proper reveal: plain black stage + fireworks, groups revealed one by
+//    one from MOST common to LEAST common, one-offs last (Chips's order).
+//    Skippable and replayable; owner preview can play it pre-reveal.
 //  - Owner can erase the board and override reveal (testing).
 //  - Entries after reveal are allowed and join the wall instantly.
 // Persistence: Upstash Redis REST if UPSTASH_REDIS_REST_URL/TOKEN set,
@@ -99,7 +102,7 @@ function moderate(text) {
 const STOPWORDS = new Set(('in on at the a an and or of to for with will would shall be is are was were ' +
   'i we you he she they it this that my our your his her their me us him them ' +
   '2027 year next get gets got go goes going become becomes make makes made ' +
-  'someone somebody everyone everybody one all more very really just finally').split(' '));
+  'someone somebody everyone everybody one all more very really just finally every each').split(' '));
 function stem(w) {
   if (w.length > 5 && w.endsWith('ing')) w = w.slice(0, -3);
   else if (w.length > 4 && w.endsWith('ed')) w = w.slice(0, -2);
@@ -144,12 +147,15 @@ function groupEntries(preds) {
     const toks = tokensOf(p.prediction);
     let g = null;
     for (const cand of groups) {
-      if (similarity(toks, cand.tokens) >= 0.5) { g = cand; break; }
+      const best = Math.max(similarity(toks, cand.tokens),
+        ...cand.memberTokens.map(t => similarity(toks, t)));
+      if (best >= 0.5) { g = cand; break; }
     }
     if (!g) {
-      g = { tokens: toks, members: [], label: p.prediction };
+      g = { tokens: toks, memberTokens: [], members: [], label: p.prediction };
       groups.push(g);
     }
+    g.memberTokens.push(toks);
     g.members.push(p);
     // Representative label: the shortest member reads cleanest as a theme.
     if (p.prediction.length < g.label.length) g.label = p.prediction;
@@ -158,6 +164,15 @@ function groupEntries(preds) {
     g.people = new Set(g.members.map(m => m.phoneKey || m.deviceToken || m.name.toLowerCase())).size;
     g.count = g.members.length;
     g.popular = g.people >= 2;
+    // Sensible theme label: shortest member, tidied of "In 2027, I will..." lead-ins.
+    g.label = String(g.label || '')
+      .replace(/^in 2027[,\s]+/i, '').replace(/^i (will|shall|am going to|want to|hope to)\s+/i, '')
+      .replace(/\s+happens?\.?$/i, '').replace(/\s+/g, ' ').trim();
+    if (g.label) g.label = g.label[0].toUpperCase() + g.label.slice(1);
+    // Dominant category drives the card colour.
+    const catCount = {};
+    for (const m of g.members) catCount[m.category] = (catCount[m.category] || 0) + 1;
+    g.category = Object.entries(catCount).sort((a, b) => b[1] - a[1])[0][0];
   }
   return groups;
 }
@@ -253,7 +268,34 @@ function wallFor(type, token) {
     .sort((a, b) => b.people - a.people || b.count - a.count)
     .slice(0, 5)
     .map(g => ({ label: g.label, people: g.people, count: g.count }));
-  return { entries, themes };
+  // Proper grouped wall: theme clusters (2+ people) boldest/biggest first,
+  // then one-offs. Owner preview and guest wall use this identical data.
+  const byPopularity = (a, b) => b.people - a.people || b.count - a.count ||
+    Math.min(...a.members.map(m => m.createdAt)) - Math.min(...b.members.map(m => m.createdAt));
+  const groupCards = groups.filter(g => g.popular).sort(byPopularity)
+    .map((g, i) => ({
+      id: 'g' + i, rank: i + 1, revealIndex: i, label: g.label, people: g.people, count: g.count,
+      category: g.category, popular: true,
+      tier: g.people >= 4 ? 'xl' : g.people === 3 ? 'lg' : 'md',
+      entries: [...g.members].sort((a, b) => a.createdAt - b.createdAt)
+        .map(m => publicPrediction(m, token, g)),
+    }));
+  const oneOffs = groups.filter(g => !g.popular)
+    .flatMap(g => g.members)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map(m => publicPrediction(m, token, groupOf.get(m.id)));
+  // Reveal sequence order (Chips): most common first, descending to least
+  // common, one-offs last. Owner preview and guest reveal share this data.
+  const revealOrder = groupCards.map((g, i) => ({
+    kind: 'group', step: i + 1, rank: g.rank, label: g.label, people: g.people,
+    count: g.count, category: g.category, tier: g.tier, entries: g.entries,
+  }));
+  if (oneOffs.length) revealOrder.push({
+    kind: 'oneoffs', step: revealOrder.length + 1, rank: null,
+    label: 'One-offs', people: 1, count: oneOffs.length,
+    category: 'Wild card', tier: 'oneoffs', entries: oneOffs,
+  });
+  return { entries, themes, groups: groupCards, oneOffs, revealOrder };
 }
 function ownerEntry(p) {
   return { id: p.id, type: typeOf(p), name: p.name, phone: p.phone || '', prediction: p.prediction, text: p.prediction, category: p.category, confidence: p.confidence, reactions: p.reactions, createdAt: p.createdAt };
@@ -295,12 +337,22 @@ function stateFor(token, ownerKey) {
     resolutions: [],
     themes: [],
     resolutionThemes: [],
+    predictionGroups: [],
+    predictionOneOffs: [],
+    resolutionGroups: [],
+    resolutionOneOffs: [],
+    predictionRevealOrder: [],
+    resolutionRevealOrder: [],
   };
   if (canSee) {
     const pw = wallFor('prediction', token);
     out.predictions = pw.entries; out.themes = pw.themes;
+    out.predictionGroups = pw.groups; out.predictionOneOffs = pw.oneOffs;
+    out.predictionRevealOrder = pw.revealOrder;
     const rw = wallFor('resolution', token);
     out.resolutions = rw.entries; out.resolutionThemes = rw.themes;
+    out.resolutionGroups = rw.groups; out.resolutionOneOffs = rw.oneOffs;
+    out.resolutionRevealOrder = rw.revealOrder;
   }
   if (owner) {
     out.revealOverride = db.revealOverride;
@@ -401,6 +453,33 @@ input:focus,textarea:focus{outline:2px solid var(--gold);border-color:transparen
 .react{padding:8px 13px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:transparent;color:var(--text);font-size:16px;cursor:pointer;touch-action:manipulation}
 .react.on{border-color:var(--gold);background:rgba(245,196,81,.2)}
 .owner{margin-top:28px}
+/* Proper grouped wall: masonry theme cards, boldest/biggest first */
+.wall{column-count:1;column-gap:14px;margin:14px 0}
+@media (min-width:600px){.wall{column-count:2}}
+.group-card{break-inside:avoid;-webkit-column-break-inside:avoid;margin:0 0 14px;border-radius:20px;padding:18px;border:2px solid var(--accent,var(--pink));
+ background:linear-gradient(160deg,var(--accentSoft,rgba(255,110,199,.16)),rgba(255,255,255,.05) 65%);
+ box-shadow:0 10px 30px rgba(0,0,0,.35),0 0 18px var(--accentSoft,rgba(255,110,199,.18))}
+.group-card h3{margin:0 0 6px;font-weight:900;line-height:1.25;color:#fff}
+.group-card.tier-xl h3{font-size:30px}
+.group-card.tier-lg h3{font-size:25px}
+.group-card.tier-md h3{font-size:21px}
+.group-card .group-meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0 4px}
+.badge.said.big{font-size:14px;padding:5px 13px}
+.group-members{margin-top:10px;display:flex;flex-direction:column;gap:10px}
+.member{background:rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.16);border-radius:14px;padding:12px 14px}
+.member.mine{border-color:var(--gold);background:rgba(245,196,81,.16);box-shadow:0 0 0 1px var(--gold)}
+.member p{margin:6px 0 8px;font-size:17px;line-height:1.45;font-weight:600}
+.member .meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;color:var(--muted);font-size:13px}
+.member .who{font-weight:800;color:var(--text);font-size:15px}
+.oneoffs-head{text-align:center;margin:26px 0 4px;font-size:21px;color:var(--gold2)}
+.oneoffs{column-count:1;column-gap:12px;margin:12px 0}
+@media (min-width:600px){.oneoffs{column-count:2}}
+.oneoff{break-inside:avoid;-webkit-column-break-inside:avoid;margin:0 0 12px;background:var(--card);border:1px solid rgba(255,255,255,.18);border-top:4px solid var(--accent,#888);border-radius:16px;padding:14px 16px}
+.oneoff.mine{border-color:var(--gold);background:rgba(245,196,81,.13)}
+.oneoff p{margin:8px 0;font-size:17px;line-height:1.45}
+.oneoff .meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;color:var(--muted);font-size:13px}
+.oneoff .who{font-weight:800;color:var(--text);font-size:15px}
+.wall-empty{text-align:center;padding:26px 10px}
 .row{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
 .owner-item{border-top:1px solid rgba(255,255,255,.15);padding:12px 0;font-size:15px;line-height:1.45}
 .owner-item .del{float:right;padding:6px 10px;border-radius:8px;border:1px solid #ff7a7a;background:transparent;color:#ffb3b3;cursor:pointer}
@@ -425,9 +504,28 @@ footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margi
 .modal-box p{color:var(--muted);line-height:1.5;margin:0 0 8px}
 .modal-actions{display:flex;flex-direction:column;gap:10px;margin-top:16px}
 .modal-actions .primary{margin-top:0}
-.sealed-page{text-align:center;padding:34px 18px}
+.sealed-page{text-align:center;padding:34px 18px;background:#000}
 .sealed-page .env{font-size:54px;display:inline-block;animation:float 3.6s ease-in-out infinite}
 .owner h3{color:var(--gold2);margin:20px 0 4px;font-size:19px}
+/* Proper reveal: plain black stage, fireworks, most-common -> least-common */
+#revealStage{position:fixed;inset:0;z-index:90;background:#000;color:#fff;overflow-y:auto;-webkit-overflow-scrolling:touch}
+#revealFx{position:fixed;inset:0;pointer-events:none;z-index:91}
+.reveal-inner{position:relative;z-index:92;max-width:720px;margin:0 auto;padding:calc(22px + env(safe-area-inset-top)) 16px calc(30px + env(safe-area-inset-bottom));text-align:center;min-height:100dvh;display:flex;flex-direction:column}
+.reveal-kicker{letter-spacing:3px;text-transform:uppercase;color:var(--gold2);font-weight:900;font-size:13px;margin:8px 0 4px}
+.reveal-title{font-size:clamp(34px,9vw,54px);margin:0 0 6px;line-height:1.05}
+.reveal-step-label{color:#ddd;font-weight:700;margin:4px 0 14px}
+.reveal-progress{height:6px;border-radius:999px;background:rgba(255,255,255,.18);overflow:hidden;margin:0 auto 18px;width:min(420px,90%)}
+.reveal-progress i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--gold),var(--pink));transition:width .5s ease}
+.reveal-card{text-align:left;background:rgba(0,0,0,.72);border:2px solid var(--accent,var(--gold));border-radius:24px;padding:22px;box-shadow:0 0 42px var(--accentSoft,rgba(245,196,81,.35));animation:revealPop .65s cubic-bezier(.2,1.4,.3,1) both}
+@keyframes revealPop{from{opacity:0;transform:scale(.82) translateY(26px)}to{opacity:1;transform:scale(1) translateY(0)}}
+.reveal-rank{color:var(--gold2);font-weight:900;letter-spacing:2px;text-transform:uppercase;font-size:13px;margin:0 0 8px}
+.reveal-card h3{margin:0 0 10px;font-size:clamp(28px,7vw,42px);line-height:1.15;font-weight:900}
+.reveal-card .group-members{max-height:44dvh;overflow-y:auto}
+.reveal-controls{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:20px}
+.reveal-controls .primary{width:auto;margin-top:0;padding:14px 26px}
+.reveal-controls .ghost{background:rgba(0,0,0,.6)}
+.reveal-end{text-align:center;padding:36px 10px;animation:revealPop .65s cubic-bezier(.2,1.4,.3,1) both}
+.reveal-end .big{font-size:64px}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>
 </head>
@@ -528,6 +626,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margi
     <div class="wall-head">
       <h2>🔮 The 2027 Predictions Wall</h2>
       <p id="wallCount" class="hint"></p>
+      <button id="replayPredBtn" class="ghost hidden">▶ Replay reveal</button>
       <button id="anotherBtn2" class="ghost">➕ Add yours</button>
     </div>
     <div id="themesBox"></div>
@@ -539,6 +638,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margi
     <div class="wall-head">
       <h2>✨ The 2027 Resolutions Wall</h2>
       <p id="resWallCount" class="hint"></p>
+      <button id="replayResBtn" class="ghost hidden">▶ Replay reveal</button>
       <button id="anotherResBtn2" class="ghost">➕ Add yours</button>
     </div>
     <div id="resThemesBox"></div>
@@ -569,6 +669,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margi
           <button id="copyList" class="ghost">📋 Copy list</button>
         </div>
         <div class="row">
+          <button id="ownerRevealPreviewBtn" class="ghost">▶ Play reveal preview</button>
           <button id="revealNowBtn" class="ghost">🎉 Reveal now (test)</button>
           <button id="hideAgainBtn" class="ghost">🤫 Hide again</button>
           <button id="autoRevealBtn" class="ghost">🕛 Back to 00:01 schedule</button>
@@ -586,6 +687,21 @@ footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margi
 
   <footer>2027 Predictions & Resolutions · Made for New Year's Eve 🎆<br>We'll check back in a year: who was right, and who kept their promise?</footer>
 </main>
+<!-- Proper reveal stage: plain black, fireworks, most-common -> least-common -->
+<div id="revealStage" class="hidden" role="dialog" aria-modal="true" aria-label="2027 reveal">
+  <canvas id="revealFx" aria-hidden="true"></canvas>
+  <div class="reveal-inner">
+    <p class="reveal-kicker">🎆 The 2027 Reveal 🎆</p>
+    <h2 class="reveal-title" id="revealTitle">🔮 Predictions</h2>
+    <p class="reveal-step-label" id="revealStepLabel"></p>
+    <div class="reveal-progress" aria-hidden="true"><i id="revealProgressBar"></i></div>
+    <div id="revealCard"></div>
+    <div class="reveal-controls">
+      <button id="revealNextBtn" class="primary">Next 🎇</button>
+      <button id="revealSkipBtn" class="ghost">Skip reveal ⏭️</button>
+    </div>
+  </div>
+</div>
 <div id="toast" class="toast hidden" role="status"></div>
 <script>
 var $ = function(id){ return document.getElementById(id); };
@@ -593,6 +709,9 @@ var esc = function(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, fun
 var CAT_ICON = {Love:'❤️',Money:'💰',Travel:'✈️',Health:'🌿',Career:'🚀',World:'🌍','Wild card':'🃏',
   'Health & fitness':'💪','Family & friends':'❤️','Mind & calm':'🧘'};
 var REACT_ICON = {heart:'❤️',laugh:'😂',crystal:'🔮'};
+var CAT_COLOUR = {Love:'#ff6ec7',Money:'#f5c451',Travel:'#3ec6e6',Health:'#7ee787',Career:'#ff9d5c',World:'#3ee6c4','Wild card':'#b18cff',
+  'Health & fitness':'#7ee787','Family & friends':'#ff6ec7','Mind & calm':'#b18cff'};
+function accentStyle(cat){ var c = CAT_COLOUR[cat] || '#ff6ec7'; return ' style="--accent:' + c + ';--accentSoft:' + c + '2e"'; }
 
 var token = localStorage.getItem('pred2027-token');
 if (!token) { token = (crypto.randomUUID ? crypto.randomUUID() : 't' + Date.now() + Math.random().toString(36).slice(2)); localStorage.setItem('pred2027-token', token); }
@@ -663,24 +782,51 @@ function entryCard(p, type) {
     '<span>' + conf + '</span></div>' +
     '<p>' + esc(p.prediction) + '</p>' + reacts + '</article>';
 }
+function memberCard(p, type, cls, noReacts) {
+  var reacts = (S.revealed && !noReacts)
+    ? '<div class="reacts">' + Object.keys(REACT_ICON).map(function(r){
+        return '<button class="react ' + (p.myReaction===r?'on':'') + '" data-id="' + p.id + '" data-r="' + r + '">' + REACT_ICON[r] + ' ' + (p.reactions[r]||0) + '</button>';
+      }).join('') + '</div>'
+    : '';
+  var conf = type === 'resolution' ? p.confidence + '% committed' : p.confidence + '% sure';
+  return '<article class="' + cls + (p.mine ? ' mine' : '') + '"' + (cls === 'oneoff' ? accentStyle(p.category) : '') + '>' +
+    '<div class="meta"><span class="who">' + esc(p.name) + '</span>' +
+    (p.mine ? '<span class="badge you">You</span>' : '') +
+    '<span class="badge">' + (CAT_ICON[p.category]||'') + ' ' + esc(p.category) + '</span>' +
+    '<span>' + conf + '</span></div>' +
+    '<p>' + esc(p.prediction) + '</p>' + reacts + '</article>';
+}
 function renderWall(type) {
   var isRes = type === 'resolution';
-  var list = isRes ? S.resolutions : S.predictions;
-  var themes = isRes ? S.resolutionThemes : S.themes;
+  var groups = (isRes ? S.resolutionGroups : S.predictionGroups) || [];
+  var oneOffs = (isRes ? S.resolutionOneOffs : S.predictionOneOffs) || [];
   var count = isRes ? S.resolutionCount : S.predictionCount;
   var people = isRes ? S.uniqueResolvers : S.uniquePredictors;
   var noun = isRes ? 'resolutions' : 'predictions';
   $(isRes ? 'resWallCount' : 'wallCount').textContent =
-    (S.owner && !S.revealed ? '👑 Owner preview — guests still see a sealed wall. ' : '') +
-    count + ' ' + noun + ' from ' + people + ' people. Most-said ones are bold, up top.';
-  $(isRes ? 'resThemesBox' : 'themesBox').innerHTML = (themes && themes.length)
-    ? '<div class="themes"><h3>' + (isRes ? '🏆 Most promised' : '🏆 Most predicted') + '</h3><ul>' + themes.map(function(t){
-        return '<li><b>' + esc(t.label) + '</b> <span class="badge said">× ' + t.people + ' people said this</span></li>';
-      }).join('') + '</ul></div>'
-    : '';
-  $(isRes ? 'resWallList' : 'wallList').innerHTML =
-    list.map(function(p){ return entryCard(p, type); }).join('') ||
-    '<p class="hint">No ' + noun + ' yet — be the first.</p>';
+    (S.owner && !S.revealed ? '👑 Owner preview — exactly the wall guests see at 00:01. ' : '') +
+    count + ' ' + noun + ' from ' + people + ' people, grouped by theme — most-said biggest, up top.';
+  // The grouped wall replaces the old themes list + line-by-line entries.
+  $(isRes ? 'resThemesBox' : 'themesBox').innerHTML = '';
+  var html = '';
+  if (groups.length) {
+    html += '<div class="wall">' + groups.map(function(g){
+      return '<section class="group-card tier-' + g.tier + '"' + accentStyle(g.category) + '>' +
+        '<h3>' + (CAT_ICON[g.category]||'✨') + ' ' + esc(g.label) + '</h3>' +
+        '<div class="group-meta"><span class="badge said big">× ' + g.people + ' people said this</span>' +
+        '<span class="badge">' + esc(g.category) + '</span></div>' +
+        '<div class="group-members">' + g.entries.map(function(p){ return memberCard(p, type, 'member'); }).join('') + '</div>' +
+        '</section>';
+    }).join('') + '</div>';
+  }
+  if (oneOffs.length) {
+    html += '<h3 class="oneoffs-head">🌟 One-offs — only one person said these</h3>' +
+      '<div class="oneoffs">' + oneOffs.map(function(p){ return memberCard(p, type, 'oneoff'); }).join('') + '</div>';
+  }
+  if (!groups.length && !oneOffs.length) {
+    html = '<p class="hint wall-empty">No ' + noun + ' yet — be the first.</p>';
+  }
+  $(isRes ? 'resWallList' : 'wallList').innerHTML = html;
 }
 function ownerItem(p) {
   var conf = p.type === 'resolution' ? p.confidence + '% committed' : p.confidence + '% sure';
@@ -697,11 +843,24 @@ function render() {
   renderChips();
   $('countdownBox').classList.toggle('hidden', S.revealed);
   $('revealedNote').classList.toggle('hidden', !S.revealed);
-  if (S.revealed && !wasRevealed && S.totalCount > 0) celebrate(160);
+  var justRevealed = S.revealed && !wasRevealed && S.totalCount > 0;
   wasRevealed = S.revealed;
+  if (justRevealed && !revealPlaying) {
+    var seenKey = 'pred2027-reveal-seen-' + S.revealAt;
+    if (!localStorage.getItem(seenKey)) {
+      localStorage.setItem(seenKey, '1');
+      setTimeout(function(){ playReveal('all'); }, 400);
+    } else celebrate(160);
+  }
   updateSubmitLabel();
 
   var canSee = S.revealed || S.owner;
+  var replayLabel = (S.owner && !S.revealed) ? '▶ Play reveal preview' : '▶ Replay reveal';
+  $('replayPredBtn').classList.toggle('hidden', !canSee);
+  $('replayResBtn').classList.toggle('hidden', !canSee);
+  $('replayPredBtn').textContent = replayLabel;
+  $('replayResBtn').textContent = replayLabel;
+  document.querySelector('.wrap').style.maxWidth = (canSee && view !== 'add') ? '980px' : '640px';
   var onAdd = view === 'add';
   var sealed = onAdd && !S.revealed && !S.owner && S.myCount > 0 && !showForm;
   $('formCard').classList.toggle('hidden', !onAdd || sealed);
@@ -866,13 +1025,29 @@ $('ownerBtn').onclick = function(){
     render(); toast('👑 Owner view unlocked — you see everything live.');
   }).catch(function(e){ toast(e.message); });
 };
-function ownerAction(path, body, msg) {
-  api(path, body).then(function(j){ S = j; render(); toast(msg); })
+function ownerAction(path, body, msg, after) {
+  api(path, body).then(function(j){ S = j; render(); toast(msg); if (after) after(); })
     .catch(function(e){ toast(e.message); });
 }
-$('revealNowBtn').onclick = function(){ ownerAction('/api/reveal', {action:'reveal'}, '🎉 Both walls revealed to everyone.'); };
-$('hideAgainBtn').onclick = function(){ ownerAction('/api/reveal', {action:'hide'}, '🤫 Both walls sealed again.'); };
-$('autoRevealBtn').onclick = function(){ ownerAction('/api/reveal', {action:'auto'}, '🕛 Back on the 00:01 schedule.'); };
+$('revealNowBtn').onclick = function(){
+  ownerAction('/api/reveal', {action:'reveal'}, '🎉 Both walls revealed to everyone.', function(){
+    localStorage.setItem('pred2027-reveal-seen-' + S.revealAt, '1');
+    playReveal('all');
+  });
+};
+$('hideAgainBtn').onclick = function(){
+  ownerAction('/api/reveal', {action:'hide'}, '🤫 Both walls sealed again.', function(){
+    localStorage.removeItem('pred2027-reveal-seen-' + S.revealAt);
+  });
+};
+$('autoRevealBtn').onclick = function(){
+  ownerAction('/api/reveal', {action:'auto'}, '🕛 Back on the 00:01 schedule.', function(){
+    localStorage.removeItem('pred2027-reveal-seen-' + S.revealAt);
+  });
+};
+$('ownerRevealPreviewBtn').onclick = function(){ playReveal('all'); };
+$('replayPredBtn').onclick = function(){ playReveal('prediction'); };
+$('replayResBtn').onclick = function(){ playReveal('resolution'); };
 $('eraseBtn').onclick = function(){
   if (!confirm('Erase BOTH boards? All predictions, resolutions, phones and reactions go. This cannot be undone.')) return;
   var typed = prompt('Type ERASE to confirm wiping both boards:');
@@ -899,6 +1074,157 @@ $('copyList').onclick = function(){
   if (navigator.clipboard) navigator.clipboard.writeText(text).then(function(){ toast('📋 Copied.'); }, function(){ toast('Copy blocked — use Download CSV instead.'); });
   else toast('Copy blocked — use Download CSV instead.');
 };
+
+
+// ---- Proper reveal: plain black stage + fireworks ----
+// Order (Chips): MOST common first, descending to least common, one-offs
+// last. Predictions wall first, then Resolutions, then Happy 2027.
+// Skippable, replayable; owner preview plays the identical sequence.
+var revealPlaying = false, revealSteps = [], revealIdx = 0, revealTimer = null, revealScope = 'all';
+function buildRevealSteps(scope) {
+  var steps = [];
+  var addWall = function(type) {
+    var order = (type === 'resolution' ? S.resolutionRevealOrder : S.predictionRevealOrder) || [];
+    // Fallback if an older cached state lacks revealOrder: groups are already
+    // sorted most-common first, one-offs last.
+    if (!order.length) {
+      var groups = (type === 'resolution' ? S.resolutionGroups : S.predictionGroups) || [];
+      var oneOffs = (type === 'resolution' ? S.resolutionOneOffs : S.predictionOneOffs) || [];
+      order = groups.map(function(g, i){ return {kind:'group', rank:i+1, label:g.label, people:g.people, count:g.count, category:g.category, tier:g.tier, entries:g.entries}; });
+      if (oneOffs.length) order.push({kind:'oneoffs', rank:null, label:'One-offs', people:1, count:oneOffs.length, category:'Wild card', tier:'oneoffs', entries:oneOffs});
+    }
+    order.forEach(function(st){
+      steps.push({kind:st.kind, type:type, rank:st.rank, label:st.label, people:st.people,
+        count:st.count, category:st.category, tier:st.tier, entries:st.entries || []});
+    });
+  };
+  if (scope === 'all' || scope === 'prediction') addWall('prediction');
+  if (scope === 'all' || scope === 'resolution') addWall('resolution');
+  steps.push({kind:'end', type:null, entries:[]});
+  return steps;
+}
+function playReveal(scope) {
+  if (!S || !(S.revealed || S.owner)) return;
+  revealScope = scope || 'all';
+  revealSteps = buildRevealSteps(revealScope);
+  revealIdx = 0; revealPlaying = true;
+  $('revealStage').classList.remove('hidden');
+  document.body.style.overflow = 'hidden';
+  startFireworks();
+  showRevealStep(0);
+}
+function showRevealStep(i) {
+  clearTimeout(revealTimer);
+  revealIdx = i;
+  var st = revealSteps[i];
+  if (!st) { endReveal(); return; }
+  var total = revealSteps.length;
+  $('revealProgressBar').style.width = Math.round((i + 1) / total * 100) + '%';
+  $('revealNextBtn').textContent = st.kind === 'end' ? 'See the walls 🎉' : 'Next 🎇';
+  $('revealSkipBtn').classList.toggle('hidden', st.kind === 'end');
+  if (st.kind === 'end') {
+    $('revealTitle').textContent = '🎉 Happy 2027!';
+    $('revealStepLabel').textContent = 'That\\'s everyone — now explore the walls.';
+    $('revealCard').innerHTML = '<div class="reveal-end"><div class="big">🥂🎆🔮✨</div>' +
+      '<h3 style="font-size:30px;margin:12px 0 6px">Happy New Year!</h3>' +
+      '<p class="hint" style="color:#ddd">Most common to least common — every prediction and resolution is now on its wall.</p></div>';
+    burstFireworks(5);
+    revealTimer = setTimeout(endReveal, 9000);
+    return;
+  }
+  var isRes = st.type === 'resolution';
+  $('revealTitle').textContent = isRes ? '✨ Resolutions' : '🔮 Predictions';
+  $('revealStepLabel').textContent = 'Step ' + (i + 1) + ' of ' + total + ' · most common first, least common last';
+  var rankText = st.kind === 'oneoffs'
+    ? '🌟 One-offs · least common — only one person said these'
+    : '#' + st.rank + (st.rank === 1 ? ' · 🏆 Most common' : ' · × ' + st.people + ' people said this');
+  var saidBadge = st.kind === 'oneoffs'
+    ? '<span class="badge said big">× ' + st.count + ' one-off' + (st.count === 1 ? '' : 's') + '</span>'
+    : '<span class="badge said big">× ' + st.people + ' people said this</span>';
+  $('revealCard').innerHTML =
+    '<section class="reveal-card"' + accentStyle(st.category) + '>' +
+    '<p class="reveal-rank">' + esc(rankText) + '</p>' +
+    '<h3>' + (CAT_ICON[st.category] || '✨') + ' ' + esc(st.label) + '</h3>' +
+    '<div class="group-meta" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' + saidBadge +
+    '<span class="badge">' + esc(st.category) + '</span></div>' +
+    '<div class="group-members">' + st.entries.map(function(p){ return memberCard(p, st.type, 'member', true); }).join('') + '</div>' +
+    '</section>';
+  $('revealStage').scrollTop = 0;
+  burstFireworks(st.kind === 'oneoffs' ? 2 : 3);
+  revealTimer = setTimeout(function(){ showRevealStep(revealIdx + 1); }, st.kind === 'oneoffs' ? 4600 : 3600);
+}
+function endReveal() {
+  clearTimeout(revealTimer);
+  revealPlaying = false;
+  $('revealStage').classList.add('hidden');
+  document.body.style.overflow = '';
+  stopFireworks();
+  setView(revealScope === 'resolution' ? 'resolutions' : 'predictions');
+  window.scrollTo({top:0, behavior:'smooth'});
+}
+$('revealNextBtn').onclick = function(){
+  if (revealSteps[revealIdx] && revealSteps[revealIdx].kind === 'end') endReveal();
+  else showRevealStep(revealIdx + 1);
+};
+$('revealSkipBtn').onclick = endReveal;
+document.addEventListener('keydown', function(e){
+  if (revealPlaying && e.key === 'Escape') endReveal();
+});
+
+// Fireworks on the plain black reveal stage (canvas, no external images).
+var rfx = $('revealFx'), rfctx = rfx.getContext('2d');
+var rockets = [], sparks = [], fwRunning = false, fwTimer = null;
+function sizeRfx(){ rfx.width = innerWidth; rfx.height = innerHeight; }
+addEventListener('resize', sizeRfx); sizeRfx();
+var FW_COLOURS = ['#f5c451','#ff6ec7','#3ee6c4','#ff9d5c','#7ec8ff','#ffffff','#b18cff'];
+function reducedMotion(){ return matchMedia('(prefers-reduced-motion: reduce)').matches; }
+function launchFirework() {
+  if (reducedMotion()) return;
+  rockets.push({
+    x: rfx.width * (0.12 + Math.random() * 0.76), y: rfx.height + 10,
+    vy: -(rfx.height * 0.011 + Math.random() * 3.2), vx: (Math.random() - 0.5) * 1.6,
+    targetY: rfx.height * (0.14 + Math.random() * 0.34),
+    colour: FW_COLOURS[Math.floor(Math.random() * FW_COLOURS.length)]
+  });
+  if (!fwRunning) { fwRunning = true; requestAnimationFrame(fwStep); }
+}
+function burstFireworks(n){ for (var i = 0; i < n; i++) setTimeout(launchFirework, i * 260); }
+function explode(r) {
+  var n = 46 + Math.floor(Math.random() * 30);
+  for (var i = 0; i < n; i++) {
+    var a = (i / n) * Math.PI * 2 + Math.random() * 0.2;
+    var sp = 1.6 + Math.random() * 3.8;
+    sparks.push({x:r.x, y:r.y, vx:Math.cos(a) * sp, vy:Math.sin(a) * sp,
+      life:52 + Math.random() * 34, colour:Math.random() < 0.25 ? '#ffffff' : r.colour});
+  }
+}
+function fwStep() {
+  rfctx.clearRect(0, 0, rfx.width, rfx.height);
+  rockets = rockets.filter(function(r){
+    r.x += r.vx; r.y += r.vy; r.vy += 0.045;
+    rfctx.fillStyle = r.colour;
+    rfctx.beginPath(); rfctx.arc(r.x, r.y, 3, 0, Math.PI * 2); rfctx.fill();
+    if (r.y <= r.targetY || r.vy >= -1) { explode(r); return false; }
+    return true;
+  });
+  sparks = sparks.filter(function(p){ return p.life > 0; });
+  sparks.forEach(function(p){
+    p.x += p.vx; p.y += p.vy; p.vy += 0.035; p.vx *= 0.985; p.life--;
+    rfctx.globalAlpha = Math.max(0, Math.min(1, p.life / 42));
+    rfctx.fillStyle = p.colour;
+    rfctx.beginPath(); rfctx.arc(p.x, p.y, 2.2, 0, Math.PI * 2); rfctx.fill();
+  });
+  rfctx.globalAlpha = 1;
+  if (revealPlaying || rockets.length || sparks.length) requestAnimationFrame(fwStep);
+  else { fwRunning = false; rfctx.clearRect(0, 0, rfx.width, rfx.height); }
+}
+function startFireworks() {
+  if (reducedMotion()) return;
+  burstFireworks(4);
+  clearInterval(fwTimer);
+  fwTimer = setInterval(function(){ if (revealPlaying) launchFirework(); }, 1150);
+}
+function stopFireworks(){ clearInterval(fwTimer); fwTimer = null; }
 
 // ---- confetti / fireworks (canvas, no external images) ----
 var fx = $('fx'), fctx = fx.getContext('2d'), parts = [], fxRunning = false;
