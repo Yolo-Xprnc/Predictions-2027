@@ -1,12 +1,15 @@
-// 2027 Predictions — SINGLE-FILE deploy variant (server.js + package.json only).
+// 2027 Predictions & Personal Resolutions — SINGLE-FILE deploy variant (server.js + package.json only).
 // HTML/CSS/JS are embedded below in PAGE; no public/ folder needed.
 // Standalone, zero dependencies, Node 18+
-// Timed-reveal predictions wall for a New Year party:
+// Timed-reveal predictions + personal resolutions walls for a New Year party:
+//  - One entry form, separate prediction + resolution fields, one submit
+//    (empty-field "are you sure?" warning; both empty blocked).
+//  - Two separate pages/walls: Predictions and Resolutions. Same rules both.
 //  - Wall is sealed for everyone until 00:01 on 1 Jan 2027, UAE time
 //    (Asia/Dubai, UTC+4) = 2026-12-31T20:01:00Z. Server-enforced.
 //  - Owner (OWNER_KEY) sees all entries live, incl. phone numbers.
-//  - Phone number required, normalised; max 3 entries per phone.
-//  - Unique predictors counted by phone number.
+//  - Phone number required, normalised; max 3 predictions AND 3 resolutions per phone.
+//  - Unique people counted by phone number (overall + per wall).
 //  - Similar predictions are grouped; popular ones are bolded with
 //    "x N people said this".
 //  - Owner can erase the board and override reveal (testing).
@@ -41,6 +44,10 @@ let storageError = misconfigured ? 'Only one Upstash env var set — set both UP
 let saveChain = Promise.resolve();
 
 const CATEGORIES = ['Love', 'Money', 'Travel', 'Health', 'Career', 'World', 'Wild card'];
+const RESOLUTION_CATEGORIES = ['Health & fitness', 'Money', 'Travel', 'Family & friends', 'Career', 'Mind & calm', 'Wild card'];
+const ENTRY_TYPES = ['prediction', 'resolution'];
+const categoriesFor = type => type === 'resolution' ? RESOLUTION_CATEGORIES : CATEGORIES;
+const typeOf = e => e.type === 'resolution' ? 'resolution' : 'prediction';
 const REACTIONS = ['heart', 'laugh', 'crystal'];
 
 // ---------- reveal logic (server time decides) ----------
@@ -109,6 +116,10 @@ const SYNONYMS = {
   promotion: 'career', promoted: 'career', job: 'career',
   rich: 'money', millionaire: 'money', lottery: 'money',
   happen: '', happens: '',
+  workout: 'exercise', fitness: 'exercise', gym: 'exercise', exercising: 'exercise',
+  jogging: 'run', running: 'run', weight: 'weight', losing: 'lose', quit: 'quit', quitting: 'quit',
+  smoking: 'smoke', saving: 'save', reading: 'read', learning: 'learn', meditate: 'meditation',
+  meditating: 'meditation', weekly: 'week', daily: 'day', monthly: 'month', yearly: 'year', resolution: '', resolve: '', promise: '', try: '', trying: '',
 };
 function tokensOf(text) {
   return new Set(String(text).toLowerCase().replace(/[^a-z0-9\s]/g, ' ')
@@ -127,7 +138,7 @@ function similarity(a, b) {
 }
 // Greedy clustering: each prediction joins the first group whose
 // representative it resembles (similarity >= 0.5), else starts a group.
-function groupPredictions(preds) {
+function groupEntries(preds) {
   const groups = [];
   for (const p of preds) {
     const toks = tokensOf(p.prediction);
@@ -150,6 +161,7 @@ function groupPredictions(preds) {
   }
   return groups;
 }
+const groupPredictions = groupEntries;
 
 // ---------- persistence ----------
 async function upstash(cmd) {
@@ -167,6 +179,7 @@ function migrate() {
   if (!db || !Array.isArray(db.predictions)) db = { predictions: [], revealOverride: null };
   if (!('revealOverride' in db)) db.revealOverride = null;
   for (const p of db.predictions) {
+    if (p.type !== 'resolution') p.type = 'prediction'; // legacy entries are predictions
     if (!p.reactions) p.reactions = { heart: 0, laugh: 0, crystal: 0 };
     if (!p.reactedBy) p.reactedBy = {};
     if (!p.phoneKey && p.phone) {
@@ -205,15 +218,17 @@ function save() {
 const uid = () => crypto.randomBytes(8).toString('hex');
 const clean = (s, max) => String(s || '').trim().replace(/\s+/g, ' ').slice(0, max);
 function isOwner(key) { return !!OWNER_KEY && !!key && key === OWNER_KEY; }
-function uniqueUsers() {
-  return new Set(db.predictions.map(p => p.phoneKey || p.deviceToken || p.name.toLowerCase())).size;
+function uniqueUsers(type) {
+  const list = type ? db.predictions.filter(p => typeOf(p) === type) : db.predictions;
+  return new Set(list.map(p => p.phoneKey || p.deviceToken || p.name.toLowerCase())).size;
 }
-function entriesForPhone(phoneKey) {
-  return db.predictions.filter(p => p.phoneKey === phoneKey).length;
+function entriesForPhone(phoneKey, type) {
+  return db.predictions.filter(p => p.phoneKey === phoneKey && (!type || typeOf(p) === type)).length;
 }
+const entriesOfType = type => db.predictions.filter(p => typeOf(p) === type);
 function publicPrediction(p, token, group) {
   return {
-    id: p.id, name: p.name, prediction: p.prediction, category: p.category,
+    id: p.id, type: typeOf(p), name: p.name, prediction: p.prediction, text: p.prediction, category: p.category,
     confidence: p.confidence, reactions: p.reactions, createdAt: p.createdAt,
     mine: !!token && p.deviceToken === token,
     myReaction: (token && p.reactedBy && p.reactedBy[token]) || null,
@@ -222,47 +237,77 @@ function publicPrediction(p, token, group) {
     popular: group ? group.popular : false,
   };
 }
+function wallFor(type, token) {
+  const list = entriesOfType(type);
+  const groups = groupEntries(list);
+  const groupOf = new Map();
+  for (const g of groups) for (const m of g.members) groupOf.set(m.id, g);
+  const entries = [...list]
+    .sort((a, b) => {
+      const ga = groupOf.get(a.id), gb = groupOf.get(b.id);
+      if (gb.people !== ga.people) return gb.people - ga.people; // most common first
+      return b.createdAt - a.createdAt;
+    })
+    .map(p => publicPrediction(p, token, groupOf.get(p.id)));
+  const themes = groups.filter(g => g.popular)
+    .sort((a, b) => b.people - a.people || b.count - a.count)
+    .slice(0, 5)
+    .map(g => ({ label: g.label, people: g.people, count: g.count }));
+  return { entries, themes };
+}
+function ownerEntry(p) {
+  return { id: p.id, type: typeOf(p), name: p.name, phone: p.phone || '', prediction: p.prediction, text: p.prediction, category: p.category, confidence: p.confidence, reactions: p.reactions, createdAt: p.createdAt };
+}
 function stateFor(token, ownerKey) {
   const owner = isOwner(ownerKey);
   const now = Date.now();
   const revealed = isRevealed(now);
   const canSee = owner || revealed;
   const mine = token ? db.predictions.filter(p => p.deviceToken === token) : [];
+  const myPreds = mine.filter(p => typeOf(p) === 'prediction');
+  const myRes = mine.filter(p => typeOf(p) === 'resolution');
+  const predCount = entriesOfType('prediction').length;
+  const resCount = entriesOfType('resolution').length;
+  const mineMap = p => ({ id: p.id, type: typeOf(p), prediction: p.prediction, text: p.prediction, category: p.category, confidence: p.confidence, createdAt: p.createdAt });
   const out = {
     ok: true, ready, owner, revealed,
     revealAt: REVEAL_AT, serverNow: now,
-    count: db.predictions.length,
+    count: predCount,
+    predictionCount: predCount,
+    resolutionCount: resCount,
+    totalCount: db.predictions.length,
     uniqueUsers: uniqueUsers(),
+    uniquePredictors: uniqueUsers('prediction'),
+    uniqueResolvers: uniqueUsers('resolution'),
     peopleCount: uniqueUsers(),
     maxPerPhone: MAX_PER_PHONE,
+    maxPerPhonePerType: MAX_PER_PHONE,
     myCount: mine.length,
+    myPredictionCount: myPreds.length,
+    myResolutionCount: myRes.length,
     contributed: mine.length > 0,
     categories: CATEGORIES,
+    resolutionCategories: RESOLUTION_CATEGORIES,
     // Own sealed entries are visible only to their own device.
-    myPredictions: mine.map(p => ({ id: p.id, prediction: p.prediction, category: p.category, confidence: p.confidence, createdAt: p.createdAt })),
+    myPredictions: myPreds.map(mineMap),
+    myResolutions: myRes.map(mineMap),
     predictions: [],
+    resolutions: [],
     themes: [],
+    resolutionThemes: [],
   };
   if (canSee) {
-    const groups = groupPredictions(db.predictions);
-    const groupOf = new Map();
-    for (const g of groups) for (const m of g.members) groupOf.set(m.id, g);
-    out.predictions = [...db.predictions]
-      .sort((a, b) => {
-        const ga = groupOf.get(a.id), gb = groupOf.get(b.id);
-        if (gb.people !== ga.people) return gb.people - ga.people; // most common first
-        return b.createdAt - a.createdAt;
-      })
-      .map(p => publicPrediction(p, token, groupOf.get(p.id)));
-    out.themes = groups.filter(g => g.popular)
-      .sort((a, b) => b.people - a.people || b.count - a.count)
-      .slice(0, 5)
-      .map(g => ({ label: g.label, people: g.people, count: g.count }));
+    const pw = wallFor('prediction', token);
+    out.predictions = pw.entries; out.themes = pw.themes;
+    const rw = wallFor('resolution', token);
+    out.resolutions = rw.entries; out.resolutionThemes = rw.themes;
   }
   if (owner) {
     out.revealOverride = db.revealOverride;
-    out.ownerPredictions = [...db.predictions].sort((a, b) => b.createdAt - a.createdAt)
-      .map(p => ({ id: p.id, name: p.name, phone: p.phone || '', prediction: p.prediction, category: p.category, confidence: p.confidence, reactions: p.reactions, createdAt: p.createdAt }));
+    const sorted = [...db.predictions].sort((a, b) => b.createdAt - a.createdAt);
+    out.ownerPredictions = sorted.filter(p => typeOf(p) === 'prediction').map(ownerEntry);
+    out.ownerResolutions = sorted.filter(p => typeOf(p) === 'resolution').map(ownerEntry);
+    out.ownerEntries = sorted.map(ownerEntry);
   }
   return out;
 }
@@ -285,7 +330,7 @@ const PAGE = `<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>2027 Predictions — New Year's Eve</title>
+<title>2027 Predictions & Resolutions — New Year's Eve</title>
 <meta name="theme-color" content="#0b1026">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%94%AE%3C/text%3E%3C/svg%3E">
 <style>
@@ -364,6 +409,25 @@ input:focus,textarea:focus{outline:2px solid var(--gold);border-color:transparen
 .yolox-link span{display:block;font-size:14px;font-weight:600;color:var(--muted);margin-top:2px}
 footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margin-top:26px}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(18px + env(safe-area-inset-bottom));z-index:60;max-width:92vw;padding:13px 18px;border-radius:14px;background:#fff;color:#141038;font-weight:700;box-shadow:0 10px 30px rgba(0,0,0,.45);text-align:center}
+.hero-sub{font-size:clamp(24px,7vw,34px);font-weight:800;margin:0;color:var(--gold2)}
+.tabs{display:flex;gap:8px;margin:18px 0 4px;background:rgba(0,0,0,.35);border:1px solid var(--line);border-radius:16px;padding:6px}
+.tabs button{flex:1;padding:12px 6px;border:0;border-radius:11px;background:transparent;color:var(--muted);font-size:15px;font-weight:800;cursor:pointer;touch-action:manipulation;line-height:1.25}
+.tabs button.on{background:linear-gradient(90deg,var(--gold),#ff9d5c);color:#241a00}
+.field-block{border:1px solid rgba(255,255,255,.18);border-radius:16px;padding:14px 14px 6px;margin:16px 0;background:rgba(0,0,0,.22)}
+.field-block.pred-block{border-color:rgba(255,110,199,.45)}
+.field-block.res-block{border-color:rgba(62,230,196,.45)}
+.field-block h3{margin:0;font-size:19px}
+.field-block .chips{margin:8px 0 2px}
+.modal{position:fixed;inset:0;z-index:70;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(5,5,20,.72)}
+.modal-box{max-width:420px;width:100%;background:linear-gradient(180deg,#241a4d,#171036);border:1px solid var(--line);border-radius:20px;padding:24px 20px;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,.6)}
+.modal-box .env{font-size:44px}
+.modal-box h3{margin:8px 0;font-size:22px}
+.modal-box p{color:var(--muted);line-height:1.5;margin:0 0 8px}
+.modal-actions{display:flex;flex-direction:column;gap:10px;margin-top:16px}
+.modal-actions .primary{margin-top:0}
+.sealed-page{text-align:center;padding:34px 18px}
+.sealed-page .env{font-size:54px;display:inline-block;animation:float 3.6s ease-in-out infinite}
+.owner h3{color:var(--gold2);margin:20px 0 4px;font-size:19px}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>
 </head>
@@ -375,10 +439,12 @@ footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margi
     <div class="ball" aria-hidden="true">🔮</div>
     <div class="sparks" aria-hidden="true">✨ 🎆 🥂 🎇 ✨</div>
     <h1>2027 <span>Predictions</span></h1>
-    <p class="tagline">Predict 2027 tonight. The wall stays sealed…<br>until <b>00:01 on 1 January</b>, UAE time. 🎉</p>
+    <p class="hero-sub">✨ & Personal Resolutions ✨</p>
+    <p class="tagline">Predict 2027 and promise yourself something tonight.<br>Both walls stay sealed until <b>00:01 on 1 January</b>, UAE time. 🎉</p>
     <div>
-      <p class="count people" id="peoplePill">👥 … predictors</p>
+      <p class="count people" id="peoplePill">👥 … people</p>
       <p class="count" id="countPill">🔮 … predictions</p>
+      <p class="count" id="resPill">✨ … resolutions</p>
     </div>
     <div id="countdownBox">
       <div class="countdown" aria-label="Countdown to reveal">
@@ -388,48 +454,103 @@ footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margi
       </div>
       <p class="reveal-note">🤫 Sealed until 00:01 UAE time · 1 Jan 2027</p>
     </div>
-    <p class="reveal-note hidden" id="revealedNote">🎉 The wall is open — Happy 2027!</p>
+    <p class="reveal-note hidden" id="revealedNote">🎉 Both walls are open — Happy 2027!</p>
   </header>
+
+  <nav class="tabs" aria-label="Pages">
+    <button type="button" id="tabAdd" data-view="add">✍️ Add yours</button>
+    <button type="button" id="tabPredictions" data-view="predictions">🔮 Predictions</button>
+    <button type="button" id="tabResolutions" data-view="resolutions">✨ Resolutions</button>
+  </nav>
 
   <!-- Step 1: contribute -->
   <section id="formCard" class="card">
-    <h2>✍️ Make your prediction</h2>
+    <h2 id="formTitle">✍️ Add yours</h2>
+    <p class="hint" style="margin-top:0">One form, two fields — fill in both, or just one. We'll double-check before sealing if either is empty.</p>
     <label>Your name *
       <input id="name" maxlength="40" placeholder="e.g. Chips" autocomplete="name">
     </label>
-    <label>Phone number * <span class="opt">(never shown on the wall — only the host sees it. Max 3 predictions per phone.)</span>
+    <label>Phone number * <span class="opt">(never shown on the walls — only the host sees it. Max 3 predictions + 3 resolutions per phone.)</span>
       <input id="phone" maxlength="25" placeholder="+971 5x xxx xxxx" autocomplete="tel" inputmode="tel">
     </label>
-    <label>Your 2027 prediction *
-      <textarea id="prediction" maxlength="280" rows="3" placeholder="In 2027, …"></textarea>
-    </label>
-    <div class="charcount"><span id="charCount">0</span>/280</div>
-    <div class="chips" id="chips" role="group" aria-label="Category"></div>
-    <label class="conf">How sure are you? <b id="confVal">70%</b>
-      <input id="confidence" type="range" min="1" max="100" value="70">
-    </label>
-    <button id="submitBtn" class="primary">🔮 Seal my prediction</button>
-    <p class="hint" id="formHint">Nobody sees the wall until 00:01 — not even you. Up to 3 predictions per phone number.</p>
+    <div class="field-block pred-block">
+      <h3>🔮 Your 2027 prediction</h3>
+      <label><span class="opt">What will happen in 2027?</span>
+        <textarea id="prediction" maxlength="280" rows="3" placeholder="In 2027, …"></textarea>
+      </label>
+      <div class="charcount"><span id="predCharCount">0</span>/280</div>
+      <div class="chips" id="predChips" role="group" aria-label="Prediction category"></div>
+      <label class="conf">How sure are you? <b id="predConfVal">70%</b>
+        <input id="predConfidence" type="range" min="1" max="100" value="70">
+      </label>
+    </div>
+    <div class="field-block res-block">
+      <h3>✨ Your personal resolution</h3>
+      <label><span class="opt">What do you promise yourself for 2027?</span>
+        <textarea id="resolution" maxlength="280" rows="3" placeholder="In 2027, I will …"></textarea>
+      </label>
+      <div class="charcount"><span id="resCharCount">0</span>/280</div>
+      <div class="chips" id="resChips" role="group" aria-label="Resolution category"></div>
+      <label class="conf">How committed are you? <b id="resConfVal">70%</b>
+        <input id="resConfidence" type="range" min="1" max="100" value="70">
+      </label>
+    </div>
+    <button id="submitBtn" class="primary">🔮✨ Seal both</button>
+    <p class="hint" id="formHint">Nobody sees either wall until 00:01 — not even you. Up to 3 predictions + 3 resolutions per phone.</p>
   </section>
+
+  <!-- Empty-field warning -->
+  <div id="emptyModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="emptyTitle">
+    <div class="modal-box">
+      <div class="env" aria-hidden="true">🤔</div>
+      <h3 id="emptyTitle">Are you sure?</h3>
+      <p id="emptyText">One field is empty — submit anyway?</p>
+      <div class="modal-actions">
+        <button id="emptySubmitBtn" class="primary">Submit anyway</button>
+        <button id="emptyBackBtn" class="ghost">Go back and fill it in</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Sealed confirmation (pre-reveal) -->
   <section id="sealedCard" class="card sealed hidden">
     <div class="env" aria-hidden="true">💌</div>
     <h2>Sealed! 🤫</h2>
-    <p class="hint" id="sealedText">Your prediction is in the envelope. The wall opens for everyone at 00:01 UAE time.</p>
+    <p class="hint" id="sealedText">Your entry is in the envelope. Both walls open for everyone at 00:01 UAE time.</p>
     <div class="mine-list" id="mineList"></div>
-    <button id="anotherBtn" class="ghost">➕ Add another (up to 3 per phone)</button>
+    <div class="row" style="justify-content:center">
+      <button id="anotherBtn" class="ghost">➕ Add more</button>
+    </div>
   </section>
 
-  <!-- Wall (post-reveal, or owner preview) -->
-  <section id="wall" class="hidden">
+  <!-- Predictions page (post-reveal, or owner preview; sealed placeholder before) -->
+  <section id="wallPredictions" class="hidden">
     <div class="wall-head">
-      <h2>🎉 The 2027 Wall</h2>
+      <h2>🔮 The 2027 Predictions Wall</h2>
       <p id="wallCount" class="hint"></p>
-      <button id="anotherBtn2" class="ghost">➕ Add a prediction</button>
+      <button id="anotherBtn2" class="ghost">➕ Add yours</button>
     </div>
     <div id="themesBox"></div>
     <div id="wallList"></div>
+  </section>
+
+  <!-- Resolutions page -->
+  <section id="wallResolutions" class="hidden">
+    <div class="wall-head">
+      <h2>✨ The 2027 Resolutions Wall</h2>
+      <p id="resWallCount" class="hint"></p>
+      <button id="anotherResBtn2" class="ghost">➕ Add yours</button>
+    </div>
+    <div id="resThemesBox"></div>
+    <div id="resWallList"></div>
+  </section>
+
+  <!-- Sealed placeholder for wall pages pre-reveal -->
+  <section id="sealedPage" class="card sealed-page hidden">
+    <div class="env" aria-hidden="true">💌</div>
+    <h2 id="sealedPageTitle">Sealed until 00:01 🤫</h2>
+    <p class="hint" id="sealedPageText"></p>
+    <button id="sealedPageAdd" class="ghost">✍️ Add yours meanwhile</button>
   </section>
 
   <!-- Owner -->
@@ -441,7 +562,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margi
       </label>
       <button id="ownerBtn" class="primary">Unlock owner view</button>
       <div id="ownerTools" class="hidden">
-        <p class="hint">You see every entry as it lands, even before the reveal. Phone numbers are owner-only.</p>
+        <p class="hint">You see every prediction and resolution as it lands, even before the reveal. Phone numbers are owner-only.</p>
         <div class="row">
           <button id="exportCsv" class="ghost">⬇️ Download CSV</button>
           <button id="exportJson" class="ghost">⬇️ Download JSON</button>
@@ -453,7 +574,7 @@ footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margi
           <button id="autoRevealBtn" class="ghost">🕛 Back to 00:01 schedule</button>
         </div>
         <div class="row">
-          <button id="eraseBtn" class="ghost danger">🧹 Erase the whole board</button>
+          <button id="eraseBtn" class="ghost danger">🧹 Erase both boards</button>
         </div>
         <p class="hint" id="ownerStatus"></p>
         <div id="ownerList"></div>
@@ -463,23 +584,26 @@ footer{text-align:center;color:var(--muted);font-size:13px;line-height:1.6;margi
 
   <a class="yolox-link" href="https://yolo-x.onrender.com" target="_blank" rel="noopener noreferrer">🌋 Play Yolo-X<span>Get together. Do the unforgettable.</span></a>
 
-  <footer>2027 Predictions · Made for New Year's Eve 🎆<br>We'll check back in a year and see who was right.</footer>
+  <footer>2027 Predictions & Resolutions · Made for New Year's Eve 🎆<br>We'll check back in a year: who was right, and who kept their promise?</footer>
 </main>
 <div id="toast" class="toast hidden" role="status"></div>
 <script>
 var $ = function(id){ return document.getElementById(id); };
 var esc = function(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); };
-var CAT_ICON = {Love:'❤️',Money:'💰',Travel:'✈️',Health:'🌿',Career:'🚀',World:'🌍','Wild card':'🃏'};
+var CAT_ICON = {Love:'❤️',Money:'💰',Travel:'✈️',Health:'🌿',Career:'🚀',World:'🌍','Wild card':'🃏',
+  'Health & fitness':'💪','Family & friends':'❤️','Mind & calm':'🧘'};
 var REACT_ICON = {heart:'❤️',laugh:'😂',crystal:'🔮'};
 
 var token = localStorage.getItem('pred2027-token');
 if (!token) { token = (crypto.randomUUID ? crypto.randomUUID() : 't' + Date.now() + Math.random().toString(36).slice(2)); localStorage.setItem('pred2027-token', token); }
 var ownerKey = sessionStorage.getItem('pred2027-owner') || '';
-var category = 'Wild card';
+var predCategory = 'Wild card';
+var resCategory = 'Wild card';
+var view = 'add';               // 'add' | 'predictions' | 'resolutions'
 var S = null;
 var serverOffset = 0;
 var wasRevealed = false;
-var showForm = false;
+var showForm = true;
 
 function toast(msg) {
   var t = $('toast'); t.textContent = msg; t.classList.remove('hidden');
@@ -493,87 +617,138 @@ function api(path, body) {
       return j;
     }); });
 }
-function renderChips(cats) {
-  $('chips').innerHTML = cats.map(function(c){
-    return '<button type="button" class="chip ' + (c===category?'on':'') + '" data-cat="' + esc(c) + '">' + (CAT_ICON[c]||'') + ' ' + esc(c) + '</button>';
+function renderChips() {
+  var predCats = S ? S.categories : ['Wild card'];
+  var resCats = S ? (S.resolutionCategories || ['Wild card']) : ['Wild card'];
+  if (predCats.indexOf(predCategory) === -1) predCategory = 'Wild card';
+  if (resCats.indexOf(resCategory) === -1) resCategory = 'Wild card';
+  $('predChips').innerHTML = predCats.map(function(c){
+    return '<button type="button" class="chip ' + (c===predCategory?'on':'') + '" data-cat="' + esc(c) + '">' + (CAT_ICON[c]||'') + ' ' + esc(c) + '</button>';
   }).join('');
-  Array.prototype.forEach.call(document.querySelectorAll('.chip'), function(b){
-    b.onclick = function(){ category = b.dataset.cat; renderChips(cats); };
+  $('resChips').innerHTML = resCats.map(function(c){
+    return '<button type="button" class="chip ' + (c===resCategory?'on':'') + '" data-cat="' + esc(c) + '">' + (CAT_ICON[c]||'') + ' ' + esc(c) + '</button>';
+  }).join('');
+  Array.prototype.forEach.call(document.querySelectorAll('#predChips .chip'), function(b){
+    b.onclick = function(){ predCategory = b.dataset.cat; renderChips(); };
   });
+  Array.prototype.forEach.call(document.querySelectorAll('#resChips .chip'), function(b){
+    b.onclick = function(){ resCategory = b.dataset.cat; renderChips(); };
+  });
+}
+function updateSubmitLabel() {
+  $('submitBtn').textContent = S && S.revealed ? '🔮✨ Add to the walls' : '🔮✨ Seal both';
+  $('formHint').textContent = S && S.revealed
+    ? 'Both walls are open — new entries appear instantly. Fill in both fields, or just one. Up to 3 predictions + 3 resolutions per phone.'
+    : 'Nobody sees either wall until 00:01 UAE time — not even you. Fill in both fields, or just one. Up to 3 predictions + 3 resolutions per phone.';
+}
+function setView(v) {
+  view = v;
+  $('tabAdd').classList.toggle('on', v === 'add');
+  $('tabPredictions').classList.toggle('on', v === 'predictions');
+  $('tabResolutions').classList.toggle('on', v === 'resolutions');
+  render();
+}
+function entryCard(p, type) {
+  var said = p.popular ? '<span class="badge said">× ' + p.groupPeople + ' people said this</span>' : '';
+  var reacts = S.revealed
+    ? '<div class="reacts">' + Object.keys(REACT_ICON).map(function(r){
+        return '<button class="react ' + (p.myReaction===r?'on':'') + '" data-id="' + p.id + '" data-r="' + r + '">' + REACT_ICON[r] + ' ' + (p.reactions[r]||0) + '</button>';
+      }).join('') + '</div>'
+    : '';
+  var conf = type === 'resolution' ? p.confidence + '% committed' : p.confidence + '% sure';
+  return '<article class="pred ' + (p.mine?'mine ':'') + (p.popular?'popular':'') + '">' +
+    '<div class="meta"><span class="who">' + esc(p.name) + '</span>' +
+    (p.mine ? '<span class="badge you">You</span>' : '') + said +
+    '<span class="badge">' + (CAT_ICON[p.category]||'') + ' ' + esc(p.category) + '</span>' +
+    '<span>' + conf + '</span></div>' +
+    '<p>' + esc(p.prediction) + '</p>' + reacts + '</article>';
+}
+function renderWall(type) {
+  var isRes = type === 'resolution';
+  var list = isRes ? S.resolutions : S.predictions;
+  var themes = isRes ? S.resolutionThemes : S.themes;
+  var count = isRes ? S.resolutionCount : S.predictionCount;
+  var people = isRes ? S.uniqueResolvers : S.uniquePredictors;
+  var noun = isRes ? 'resolutions' : 'predictions';
+  $(isRes ? 'resWallCount' : 'wallCount').textContent =
+    (S.owner && !S.revealed ? '👑 Owner preview — guests still see a sealed wall. ' : '') +
+    count + ' ' + noun + ' from ' + people + ' people. Most-said ones are bold, up top.';
+  $(isRes ? 'resThemesBox' : 'themesBox').innerHTML = (themes && themes.length)
+    ? '<div class="themes"><h3>' + (isRes ? '🏆 Most promised' : '🏆 Most predicted') + '</h3><ul>' + themes.map(function(t){
+        return '<li><b>' + esc(t.label) + '</b> <span class="badge said">× ' + t.people + ' people said this</span></li>';
+      }).join('') + '</ul></div>'
+    : '';
+  $(isRes ? 'resWallList' : 'wallList').innerHTML =
+    list.map(function(p){ return entryCard(p, type); }).join('') ||
+    '<p class="hint">No ' + noun + ' yet — be the first.</p>';
+}
+function ownerItem(p) {
+  var conf = p.type === 'resolution' ? p.confidence + '% committed' : p.confidence + '% sure';
+  return '<div class="owner-item"><button class="del" data-id="' + p.id + '">Delete</button>' +
+    '<b>' + esc(p.name) + '</b>' + (p.phone ? ' · 📱 ' + esc(p.phone) : ' · no phone') + '<br>' +
+    esc(p.prediction) + '<br><span class="hint">' + esc(p.category) + ' · ' + conf + ' · ' + new Date(p.createdAt).toLocaleString() + '</span></div>';
 }
 function render() {
   if (!S) return;
   serverOffset = S.serverNow - Date.now();
-  $('peoplePill').textContent = '👥 ' + S.uniqueUsers + ' unique predictor' + (S.uniqueUsers===1?'':'s');
-  $('countPill').textContent = '🔮 ' + S.count + ' prediction' + (S.count===1?'':'s') + ' sealed';
-  if (S.revealed) $('countPill').textContent = '🔮 ' + S.count + ' prediction' + (S.count===1?'':'s');
-  renderChips(S.categories);
+  $('peoplePill').textContent = '👥 ' + S.uniqueUsers + ' unique ' + (S.uniqueUsers===1?'person':'people');
+  $('countPill').textContent = '🔮 ' + S.predictionCount + ' prediction' + (S.predictionCount===1?'':'s') + (S.revealed?'':' sealed');
+  $('resPill').textContent = '✨ ' + S.resolutionCount + ' resolution' + (S.resolutionCount===1?'':'s') + (S.revealed?'':' sealed');
+  renderChips();
   $('countdownBox').classList.toggle('hidden', S.revealed);
   $('revealedNote').classList.toggle('hidden', !S.revealed);
-  if (S.revealed && !wasRevealed && S.count > 0) celebrate(160);
+  if (S.revealed && !wasRevealed && S.totalCount > 0) celebrate(160);
   wasRevealed = S.revealed;
+  updateSubmitLabel();
 
-  var showWall = S.revealed || S.owner;
-  $('wall').classList.toggle('hidden', !showWall);
-  var sealed = !S.revealed && !S.owner && S.myCount > 0 && !showForm;
+  var canSee = S.revealed || S.owner;
+  var onAdd = view === 'add';
+  var sealed = onAdd && !S.revealed && !S.owner && S.myCount > 0 && !showForm;
+  $('formCard').classList.toggle('hidden', !onAdd || sealed);
   $('sealedCard').classList.toggle('hidden', !sealed);
-  $('formCard').classList.toggle('hidden', sealed || (showWall && !showForm));
-  $('submitBtn').textContent = S.revealed ? '🔮 Add to the wall' : '🔮 Seal my prediction';
-  $('formHint').textContent = S.revealed
-    ? 'The wall is open — new predictions appear instantly. Up to 3 per phone number.'
-    : 'Nobody sees the wall until 00:01 UAE time — not even you. Up to 3 predictions per phone number.';
+  $('wallPredictions').classList.toggle('hidden', !(view === 'predictions' && canSee));
+  $('wallResolutions').classList.toggle('hidden', !(view === 'resolutions' && canSee));
+  var sealedPage = (view === 'predictions' || view === 'resolutions') && !canSee;
+  $('sealedPage').classList.toggle('hidden', !sealedPage);
+  if (sealedPage) {
+    var isRes = view === 'resolutions';
+    $('sealedPageTitle').textContent = (isRes ? '✨ Resolutions' : '🔮 Predictions') + ' sealed until 00:01 🤫';
+    $('sealedPageText').textContent = (isRes ? S.resolutionCount + ' resolutions from ' + S.uniqueResolvers + ' people' : S.predictionCount + ' predictions from ' + S.uniquePredictors + ' people') +
+      ' are in the envelope. This wall opens for everyone at 00:01 UAE time, 1 Jan 2027.';
+  }
 
   if (sealed) {
-    $('mineList').innerHTML = '<p class="hint">Your sealed prediction' + (S.myCount===1?'':'s') + ' (' + S.myCount + ' from this phone):</p>' +
-      S.myPredictions.map(function(p){
-        return '<div class="mine-item">' + (CAT_ICON[p.category]||'') + ' ' + esc(p.prediction) + ' <span class="hint">· ' + p.confidence + '% sure</span></div>';
-      }).join('');
+    var mineHtml = '';
+    if (S.myPredictions.length) mineHtml += '<p class="hint">🔮 Your sealed predictions (' + S.myPredictionCount + '/3):</p>' +
+      S.myPredictions.map(function(p){ return '<div class="mine-item">' + (CAT_ICON[p.category]||'') + ' ' + esc(p.prediction) + ' <span class="hint">· ' + p.confidence + '% sure</span></div>'; }).join('');
+    if (S.myResolutions.length) mineHtml += '<p class="hint">✨ Your sealed resolutions (' + S.myResolutionCount + '/3):</p>' +
+      S.myResolutions.map(function(p){ return '<div class="mine-item">' + (CAT_ICON[p.category]||'') + ' ' + esc(p.prediction) + ' <span class="hint">· ' + p.confidence + '% committed</span></div>'; }).join('');
+    $('mineList').innerHTML = mineHtml;
   }
 
-  if (showWall) {
-    $('wallCount').textContent = (S.owner && !S.revealed ? '👑 Owner preview — guests still see a sealed wall. ' : '') +
-      S.count + ' predictions from ' + S.uniqueUsers + ' people. Most-said ones are bold, up top.';
-    $('themesBox').innerHTML = (S.themes && S.themes.length)
-      ? '<div class="themes"><h3>🏆 Most predicted</h3><ul>' + S.themes.map(function(t){
-          return '<li><b>' + esc(t.label) + '</b> <span class="badge said">× ' + t.people + ' people said this</span></li>';
-        }).join('') + '</ul></div>'
-      : '';
-    $('wallList').innerHTML = S.predictions.map(function(p){
-      var said = p.popular ? '<span class="badge said">× ' + p.groupPeople + ' people said this</span>' : '';
-      var reacts = S.revealed
-        ? '<div class="reacts">' + Object.keys(REACT_ICON).map(function(r){
-            return '<button class="react ' + (p.myReaction===r?'on':'') + '" data-id="' + p.id + '" data-r="' + r + '">' + REACT_ICON[r] + ' ' + (p.reactions[r]||0) + '</button>';
-          }).join('') + '</div>'
-        : '';
-      return '<article class="pred ' + (p.mine?'mine ':'') + (p.popular?'popular':'') + '">' +
-        '<div class="meta"><span class="who">' + esc(p.name) + '</span>' +
-        (p.mine ? '<span class="badge you">You</span>' : '') + said +
-        '<span class="badge">' + (CAT_ICON[p.category]||'') + ' ' + esc(p.category) + '</span>' +
-        '<span>' + p.confidence + '% sure</span></div>' +
-        '<p>' + esc(p.prediction) + '</p>' + reacts + '</article>';
-    }).join('') || '<p class="hint">No predictions yet — be the first.</p>';
-    Array.prototype.forEach.call(document.querySelectorAll('.react'), function(b){
-      b.onclick = function(){
-        api('/api/react', {id:b.dataset.id, reaction:b.dataset.r})
-          .then(function(j){ S = j; render(); })
-          .catch(function(e){ toast(e.message); });
-      };
-    });
-  }
+  if (canSee && view === 'predictions') renderWall('prediction');
+  if (canSee && view === 'resolutions') renderWall('resolution');
+  Array.prototype.forEach.call(document.querySelectorAll('.react'), function(b){
+    b.onclick = function(){
+      api('/api/react', {id:b.dataset.id, reaction:b.dataset.r})
+        .then(function(j){ S = j; render(); })
+        .catch(function(e){ toast(e.message); });
+    };
+  });
 
   if (S.owner && S.ownerPredictions) {
     $('ownerTools').classList.remove('hidden');
-    $('ownerStatus').textContent = '👥 ' + S.uniqueUsers + ' unique predictors (by phone) · 🔮 ' + S.count + ' predictions · ' +
-      (S.revealed ? 'wall OPEN' : 'wall sealed') +
+    $('ownerStatus').textContent = '👥 ' + S.uniqueUsers + ' unique people (by phone) · 🔮 ' + S.predictionCount + ' predictions (' + S.uniquePredictors + ' people) · ✨ ' + S.resolutionCount + ' resolutions (' + S.uniqueResolvers + ' people) · ' +
+      (S.revealed ? 'walls OPEN' : 'walls sealed') +
       (S.revealOverride ? ' (owner override: ' + S.revealOverride + ')' : ' (on 00:01 schedule)');
-    $('ownerList').innerHTML = S.ownerPredictions.map(function(p){
-      return '<div class="owner-item"><button class="del" data-id="' + p.id + '">Delete</button>' +
-        '<b>' + esc(p.name) + '</b>' + (p.phone ? ' · 📱 ' + esc(p.phone) : ' · no phone') + '<br>' +
-        esc(p.prediction) + '<br><span class="hint">' + esc(p.category) + ' · ' + p.confidence + '% · ' + new Date(p.createdAt).toLocaleString() + '</span></div>';
-    }).join('') || '<p class="hint">No predictions yet.</p>';
+    $('ownerList').innerHTML =
+      '<h3>🔮 Predictions (' + S.predictionCount + ')</h3>' +
+      (S.ownerPredictions.map(ownerItem).join('') || '<p class="hint">No predictions yet.</p>') +
+      '<h3>✨ Resolutions (' + S.resolutionCount + ')</h3>' +
+      (S.ownerResolutions.map(ownerItem).join('') || '<p class="hint">No resolutions yet.</p>');
     Array.prototype.forEach.call(document.querySelectorAll('.del'), function(b){
       b.onclick = function(){
-        if (!confirm('Delete this prediction?')) return;
+        if (!confirm('Delete this entry?')) return;
         api('/api/delete', {id:b.dataset.id})
           .then(function(j){ S = j; render(); toast('Deleted.'); })
           .catch(function(e){ toast(e.message); });
@@ -596,32 +771,91 @@ function tickCountdown() {
 setInterval(tickCountdown, 500);
 setInterval(refresh, 20000);
 
-$('prediction').addEventListener('input', function(e){ $('charCount').textContent = e.target.value.length; });
-$('confidence').addEventListener('input', function(e){ $('confVal').textContent = e.target.value + '%'; });
-$('submitBtn').onclick = function(){
+$('prediction').addEventListener('input', function(e){ $('predCharCount').textContent = e.target.value.length; });
+$('resolution').addEventListener('input', function(e){ $('resCharCount').textContent = e.target.value.length; });
+$('predConfidence').addEventListener('input', function(e){ $('predConfVal').textContent = e.target.value + '%'; });
+$('resConfidence').addEventListener('input', function(e){ $('resConfVal').textContent = e.target.value + '%'; });
+$('tabAdd').onclick = function(){ setView('add'); };
+$('tabPredictions').onclick = function(){ setView('predictions'); };
+$('tabResolutions').onclick = function(){ setView('resolutions'); };
+
+var pendingSubmit = null;
+function askEmpty(emptyLabel, proceed) {
+  $('emptyText').textContent = 'Your ' + emptyLabel + ' is empty — submit anyway?';
+  $('emptyModal').classList.remove('hidden');
+  pendingSubmit = proceed;
+  $('emptySubmitBtn').focus();
+}
+$('emptySubmitBtn').onclick = function(){
+  $('emptyModal').classList.add('hidden');
+  var fn = pendingSubmit; pendingSubmit = null;
+  if (fn) fn();
+};
+$('emptyBackBtn').onclick = function(){
+  $('emptyModal').classList.add('hidden');
+  pendingSubmit = null;
+  var emptyId = $('prediction').value.trim() ? 'resolution' : 'prediction';
+  $(emptyId).focus();
+  $(emptyId).scrollIntoView({behavior:'smooth', block:'center'});
+};
+
+function doSubmit() {
   var btn = $('submitBtn'); btn.disabled = true;
-  api('/api/predict', {
-    name: $('name').value, phone: $('phone').value, prediction: $('prediction').value,
-    category: category, confidence: $('confidence').value
+  api('/api/submit', {
+    name: $('name').value, phone: $('phone').value,
+    predictionText: $('prediction').value, resolutionText: $('resolution').value,
+    predictionCategory: predCategory, resolutionCategory: resCategory,
+    predictionConfidence: $('predConfidence').value, resolutionConfidence: $('resConfidence').value
   }).then(function(j){
-    S = j; showForm = false;
+    S = j;
+    var sub = j.submission || {accepted:[], skipped:[]};
     localStorage.setItem('pred2027-name', $('name').value.trim());
     localStorage.setItem('pred2027-phone', $('phone').value.trim());
-    $('prediction').value = ''; $('charCount').textContent = '0';
-    render(); celebrate(90);
-    toast(S.revealed ? '🎉 You are on the wall!' : '💌 Sealed! See you at 00:01.');
-    window.scrollTo({top:0, behavior:'smooth'});
+    // Clear accepted fields; keep any skipped (at-limit) text so it is not lost.
+    if (sub.accepted.indexOf('prediction') !== -1) { $('prediction').value = ''; $('predCharCount').textContent = '0'; }
+    if (sub.accepted.indexOf('resolution') !== -1) { $('resolution').value = ''; $('resCharCount').textContent = '0'; }
+    view = 'add';
+    $('tabAdd').classList.add('on'); $('tabPredictions').classList.remove('on'); $('tabResolutions').classList.remove('on');
+    if (sub.skipped && sub.skipped.length) {
+      showForm = true; render(); celebrate(60);
+      toast('⚠️ ' + sub.skipped.map(function(x){ return x.reason; }).join(' '));
+      $('formCard').scrollIntoView({behavior:'smooth'});
+    } else {
+      showForm = false; render(); celebrate(90);
+      var what = sub.accepted.length === 2 ? 'prediction + resolution' : (sub.accepted[0] === 'resolution' ? 'resolution' : 'prediction');
+      toast(S.revealed ? '🎉 Your ' + what + ' is on the wall!' : '💌 Sealed! Your ' + what + ' — see you at 00:01.');
+      window.scrollTo({top:0, behavior:'smooth'});
+    }
   }).catch(function(e){ toast(e.message); })
   .then(function(){ btn.disabled = false; });
+}
+$('submitBtn').onclick = function(){
+  var pred = $('prediction').value.trim();
+  var res = $('resolution').value.trim();
+  if (!pred && !res) {
+    toast('✍️ Add a prediction, a resolution, or both — both fields are empty.');
+    $('prediction').focus();
+    return;
+  }
+  if (pred && pred.length < 3) { toast('🔮 Your prediction needs a few words at least.'); $('prediction').focus(); return; }
+  if (res && res.length < 3) { toast('✨ Your resolution needs a few words at least.'); $('resolution').focus(); return; }
+  if (!pred) { askEmpty('prediction', doSubmit); return; }
+  if (!res) { askEmpty('resolution', doSubmit); return; }
+  doSubmit();
 };
-function openForm() {
-  showForm = true; render();
+function openForm(focusType) {
+  view = 'add'; showForm = true;
+  $('tabAdd').classList.add('on'); $('tabPredictions').classList.remove('on'); $('tabResolutions').classList.remove('on');
+  render();
   $('name').value = localStorage.getItem('pred2027-name') || $('name').value;
   $('phone').value = localStorage.getItem('pred2027-phone') || $('phone').value;
-  $('formCard').scrollIntoView({behavior:'smooth'}); $('prediction').focus();
+  $('formCard').scrollIntoView({behavior:'smooth'});
+  $(focusType === 'resolution' ? 'resolution' : 'prediction').focus();
 }
-$('anotherBtn').onclick = openForm;
-$('anotherBtn2').onclick = openForm;
+$('anotherBtn').onclick = function(){ openForm(); };
+$('anotherBtn2').onclick = function(){ openForm('prediction'); };
+$('anotherResBtn2').onclick = function(){ openForm('resolution'); };
+$('sealedPageAdd').onclick = function(){ openForm(view === 'resolutions' ? 'resolution' : 'prediction'); };
 $('ownerToggle').onclick = function(){ $('ownerPanel').classList.toggle('hidden'); };
 $('ownerBtn').onclick = function(){
   ownerKey = $('ownerKey').value.trim();
@@ -636,14 +870,14 @@ function ownerAction(path, body, msg) {
   api(path, body).then(function(j){ S = j; render(); toast(msg); })
     .catch(function(e){ toast(e.message); });
 }
-$('revealNowBtn').onclick = function(){ ownerAction('/api/reveal', {action:'reveal'}, '🎉 Wall revealed to everyone.'); };
-$('hideAgainBtn').onclick = function(){ ownerAction('/api/reveal', {action:'hide'}, '🤫 Wall sealed again.'); };
+$('revealNowBtn').onclick = function(){ ownerAction('/api/reveal', {action:'reveal'}, '🎉 Both walls revealed to everyone.'); };
+$('hideAgainBtn').onclick = function(){ ownerAction('/api/reveal', {action:'hide'}, '🤫 Both walls sealed again.'); };
 $('autoRevealBtn').onclick = function(){ ownerAction('/api/reveal', {action:'auto'}, '🕛 Back on the 00:01 schedule.'); };
 $('eraseBtn').onclick = function(){
-  if (!confirm('Erase the WHOLE board? All predictions, phones and reactions go. This cannot be undone.')) return;
-  var typed = prompt('Type ERASE to confirm wiping the board:');
+  if (!confirm('Erase BOTH boards? All predictions, resolutions, phones and reactions go. This cannot be undone.')) return;
+  var typed = prompt('Type ERASE to confirm wiping both boards:');
   if (typed !== 'ERASE') { toast('Erase cancelled.'); return; }
-  ownerAction('/api/erase', {confirm:'ERASE'}, '🧹 Board erased. Fresh start!');
+  ownerAction('/api/erase', {confirm:'ERASE'}, '🧹 Both boards erased. Fresh start!');
 };
 function download(name, text, type) {
   var a = document.createElement('a');
@@ -652,17 +886,16 @@ function download(name, text, type) {
 }
 var csvCell = function(v){ return '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"'; };
 $('exportCsv').onclick = function(){
-  if (!S || !S.ownerPredictions) return;
-  var rows = [['name','phone','prediction','category','confidence','hearts','laughs','crystals','created']].concat(
-    S.ownerPredictions.map(function(p){ return [p.name,p.phone,p.prediction,p.category,p.confidence,p.reactions.heart,p.reactions.laugh,p.reactions.crystal,new Date(p.createdAt).toISOString()]; }));
-  download('2027-predictions.csv', rows.map(function(r){ return r.map(csvCell).join(','); }).join('\\n'), 'text/csv');
+  if (!S || !S.ownerEntries) return;
+  var rows = [['type','name','phone','text','category','confidence','hearts','laughs','crystals','created']].concat(
+    S.ownerEntries.map(function(p){ return [p.type,p.name,p.phone,p.prediction,p.category,p.confidence,p.reactions.heart,p.reactions.laugh,p.reactions.crystal,new Date(p.createdAt).toISOString()]; }));
+  download('2027-predictions-resolutions.csv', rows.map(function(r){ return r.map(csvCell).join(','); }).join('\\n'), 'text/csv');
 };
-$('exportJson').onclick = function(){ if (S && S.ownerPredictions) download('2027-predictions.json', JSON.stringify(S.ownerPredictions, null, 2), 'application/json'); };
+$('exportJson').onclick = function(){ if (S && S.ownerEntries) download('2027-predictions-resolutions.json', JSON.stringify({predictions:S.ownerPredictions, resolutions:S.ownerResolutions}, null, 2), 'application/json'); };
 $('copyList').onclick = function(){
-  if (!S || !S.ownerPredictions) return;
-  var text = S.ownerPredictions.map(function(p){
-    return p.name + (p.phone ? ' (' + p.phone + ')' : '') + ': ' + p.prediction + ' [' + p.category + ', ' + p.confidence + '%]';
-  }).join('\\n');
+  if (!S || !S.ownerEntries) return;
+  var fmt = function(p){ return p.name + (p.phone ? ' (' + p.phone + ')' : '') + ': ' + p.prediction + ' [' + p.category + ', ' + p.confidence + '%]'; };
+  var text = 'PREDICTIONS\\n' + S.ownerPredictions.map(fmt).join('\\n') + '\\n\\nRESOLUTIONS\\n' + S.ownerResolutions.map(fmt).join('\\n');
   if (navigator.clipboard) navigator.clipboard.writeText(text).then(function(){ toast('📋 Copied.'); }, function(){ toast('Copy blocked — use Download CSV instead.'); });
   else toast('Copy blocked — use Download CSV instead.');
 };
@@ -701,6 +934,8 @@ function fxStep() {
 if (ownerKey) $('ownerPanel').classList.remove('hidden');
 $('name').value = localStorage.getItem('pred2027-name') || '';
 $('phone').value = localStorage.getItem('pred2027-phone') || '';
+renderChips();
+$('tabAdd').classList.add('on');
 refresh().then(tickCountdown);
 </script>
 </body>
@@ -714,7 +949,10 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/health') {
       return send(res, ready ? 200 : 503, {
         ok: ready, ready, storage: useUpstash ? 'upstash' : 'file',
-        predictions: db.predictions.length, uniqueUsers: uniqueUsers(),
+        predictions: entriesOfType('prediction').length,
+        resolutions: entriesOfType('resolution').length,
+        totalEntries: db.predictions.length,
+        uniqueUsers: uniqueUsers(), uniquePredictors: uniqueUsers('prediction'), uniqueResolvers: uniqueUsers('resolution'),
         revealed: isRevealed(), revealAt: REVEAL_AT, error: storageError,
       });
     }
@@ -725,39 +963,80 @@ const server = http.createServer(async (req, res) => {
 
       if (p === '/api/state') return send(res, 200, stateFor(token, body.ownerKey));
 
-      if (p === '/api/predict') {
+      if (p === '/api/predict' || p === '/api/resolution' || p === '/api/submit') {
+        // One form, separate fields: {predictionText, resolutionText} (also
+        // {prediction, resolution}). Legacy single-entry bodies
+        // {type, prediction|text} still work via /api/predict, /api/resolution.
+        let predText = '', resText = '';
+        if ('predictionText' in body || 'resolutionText' in body) {
+          predText = String(body.predictionText || '').trim().slice(0, 280);
+          resText = String(body.resolutionText || '').trim().slice(0, 280);
+        } else if ('prediction' in body && 'resolution' in body) {
+          predText = String(body.prediction || '').trim().slice(0, 280);
+          resText = String(body.resolution || '').trim().slice(0, 280);
+        } else {
+          const type = (p === '/api/resolution' || body.type === 'resolution') ? 'resolution' : 'prediction';
+          const text = String(body.prediction || body.resolution || body.text || '').trim().slice(0, 280);
+          if (type === 'resolution') resText = text; else predText = text;
+        }
         const name = clean(body.name, 40);
         const phone = normalisePhone(body.phone);
-        const prediction = String(body.prediction || '').trim().slice(0, 280);
-        const category = CATEGORIES.includes(body.category) ? body.category : 'Wild card';
-        let confidence = parseInt(body.confidence, 10);
-        if (isNaN(confidence)) confidence = 70;
-        confidence = Math.max(1, Math.min(100, confidence));
         if (!token) return send(res, 400, { error: 'Missing device token — refresh and try again.' });
         if (name.length < 1) return send(res, 400, { error: 'Please enter your name.' });
-        if (!phone) return send(res, 400, { error: 'Please enter a valid phone number — it is how we count unique predictors (never shown on the wall).' });
-        if (prediction.length < 3) return send(res, 400, { error: 'Please write your prediction (a few words at least).' });
-        if (!moderate(name + ' ' + prediction)) {
-          return send(res, 400, { error: '🚫 That one is blocked — keep it party-friendly and try another prediction.' });
+        if (!phone) return send(res, 400, { error: 'Please enter a valid phone number — it is how we count unique people (never shown on the wall).' });
+        if (!predText && !resText) {
+          return send(res, 400, { error: '✍️ Add a prediction, a resolution, or both — both fields are empty.' });
         }
-        if (entriesForPhone(phone.key) >= MAX_PER_PHONE) {
-          return send(res, 429, { error: `That phone number already has ${MAX_PER_PHONE} predictions — that is the limit. Enjoy the party! 🎉` });
+        const wanted = [];
+        if (predText) wanted.push({ type: 'prediction', noun: 'prediction', text: predText,
+          category: body.predictionCategory || body.category, confidence: body.predictionConfidence != null ? body.predictionConfidence : body.confidence });
+        if (resText) wanted.push({ type: 'resolution', noun: 'resolution', text: resText,
+          category: body.resolutionCategory || body.category, confidence: body.resolutionConfidence != null ? body.resolutionConfidence : body.confidence });
+        // Validate everything before inserting anything (no partial offensive/short saves).
+        if (!moderate(name)) {
+          return send(res, 400, { error: '🚫 That name is blocked — keep it party-friendly.' });
         }
-        const pred = {
-          id: uid(), name, phone: phone.display, phoneKey: phone.key,
-          prediction, category, confidence,
-          reactions: { heart: 0, laugh: 0, crystal: 0 }, reactedBy: {},
-          deviceToken: token, createdAt: Date.now(),
-        };
-        db.predictions.push(pred);
+        for (const w of wanted) {
+          if (w.text.length < 3) return send(res, 400, { error: `Please write your ${w.noun} (a few words at least).` });
+          if (!moderate(w.text)) {
+            return send(res, 400, { error: `🚫 That ${w.noun} is blocked — keep it party-friendly and try another ${w.noun}.` });
+          }
+          const cats = categoriesFor(w.type);
+          w.category = cats.includes(w.category) ? w.category : 'Wild card';
+          let conf = parseInt(w.confidence, 10);
+          if (isNaN(conf)) conf = 70;
+          w.confidence = Math.max(1, Math.min(100, conf));
+        }
+        // Limits are per type: a type at its limit is skipped (reported back),
+        // the other filled type still goes in.
+        const accepted = [], skipped = [];
+        const now = Date.now();
+        for (const w of wanted) {
+          if (entriesForPhone(phone.key, w.type) >= MAX_PER_PHONE) {
+            skipped.push({ type: w.type, reason: `That phone already has ${MAX_PER_PHONE} ${w.noun}s — the limit per phone, so this ${w.noun} was not added.` });
+            continue;
+          }
+          db.predictions.push({
+            id: uid(), type: w.type, name, phone: phone.display, phoneKey: phone.key,
+            prediction: w.text, category: w.category, confidence: w.confidence,
+            reactions: { heart: 0, laugh: 0, crystal: 0 }, reactedBy: {},
+            deviceToken: token, createdAt: now,
+          });
+          accepted.push(w.type);
+        }
+        if (!accepted.length) {
+          return send(res, 429, { error: skipped.map(x => x.reason).join(' ') + ' 🎉' });
+        }
         await save();
-        return send(res, 200, stateFor(token, body.ownerKey));
+        const out = stateFor(token, body.ownerKey);
+        out.submission = { accepted, skipped };
+        return send(res, 200, out);
       }
 
       if (p === '/api/react') {
         if (!isRevealed()) return send(res, 403, { error: '🤫 The wall is sealed until 00:01 UAE time — reactions open at the reveal.' });
         const pred = db.predictions.find(x => x.id === body.id);
-        if (!pred) return send(res, 404, { error: 'Prediction not found.' });
+        if (!pred) return send(res, 404, { error: 'Entry not found.' });
         const reaction = REACTIONS.includes(body.reaction) ? body.reaction : null;
         if (!reaction) return send(res, 400, { error: 'Unknown reaction.' });
         pred.reactedBy = pred.reactedBy || {};
@@ -775,7 +1054,7 @@ const server = http.createServer(async (req, res) => {
         if (!isOwner(body.ownerKey)) return send(res, 403, { error: 'Owner key required.' });
         const before = db.predictions.length;
         db.predictions = db.predictions.filter(x => x.id !== body.id);
-        if (db.predictions.length === before) return send(res, 404, { error: 'Prediction not found.' });
+        if (db.predictions.length === before) return send(res, 404, { error: 'Entry not found.' });
         await save();
         return send(res, 200, stateFor(token, body.ownerKey));
       }
@@ -791,7 +1070,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, stateFor(token, body.ownerKey));
       }
 
-      // Owner erase: wipe the whole board after test tries.
+      // Owner erase: wipe BOTH boards (predictions + resolutions) after test tries.
       if (p === '/api/erase') {
         if (!isOwner(body.ownerKey)) return send(res, 403, { error: 'Owner key required.' });
         if (body.confirm !== 'ERASE') return send(res, 400, { error: 'Type ERASE to confirm wiping the board.' });
@@ -816,6 +1095,6 @@ const server = http.createServer(async (req, res) => {
 });
 
 load().then(() => server.listen(PORT, () => console.log(
-  `2027 Predictions on :${PORT} storage=${useUpstash ? 'upstash' : 'file'} reveal=${new Date(REVEAL_AT).toISOString()}`)));
+  `2027 Predictions & Resolutions on :${PORT} storage=${useUpstash ? 'upstash' : 'file'} reveal=${new Date(REVEAL_AT).toISOString()}`)));
 process.on('SIGTERM', async () => { await saveChain; process.exit(0); });
 process.on('SIGINT', async () => { await saveChain; process.exit(0); });
